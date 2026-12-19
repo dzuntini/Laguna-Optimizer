@@ -1,0 +1,6 @@
+# Personal game data, never published
+laguna_donnees*
+laguna_journal_prix*
+*.json
+*.jsonl
+__pycache__/

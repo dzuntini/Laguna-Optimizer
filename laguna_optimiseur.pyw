@@ -1,0 +1,2322 @@
+"""Laguna Rosa - optimiseur d'achats (embauches, améliorations, objets).
+
+Formule du jeu (vérifiée sur 9 bâtiments) :
+    Revenu = Base x (1 + Companions) x (1 + Crewmates + Upgrades + Fish Farm + Alliance + Trophy + Fishing)
+    Base   = employés x revenu/employé + Crewmate Commerce Ability + Trophy (/s) + Fishing (/s)
+    Upgrades = bonus du niveau du bâtiment - 100 %
+"""
+import copy
+import json
+import math
+import sys
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk, messagebox
+
+DATA_FILE = Path(__file__).with_name("laguna_donnees.json")
+LOG_FILE = Path(__file__).with_name("laguna_journal_prix.jsonl")  # une ligne JSON par prix validé (prévu vs réel)
+
+# ----------------------------------------------------------------------------- données de départ
+def _b(name, per_emp, emp, max_emp, price, level, nxt, upg, crew, fish, alliance, comp, history):
+    return dict(name=name, per_emp=per_emp, employees=emp, max_emp=max_emp, price=price, price_estimated=False,
+                level=level, next_level=nxt, upg_cost=upg, crew=crew, fish=fish, alliance=alliance, trophy=0.0,
+                fishing=0.0, companions=comp, cca=10120.0, trophy_flat=0.0, fishing_flat=0.0, history=history)
+
+FACTIONS = ["Muses", "Keepers", "Brawlers", "Analysts", "Mavericks"]
+FACTION_OF = {"Hotel": "Mavericks", "Rental Store": "Keepers", "Administration Hall": "Analysts", "Cruise Port": "Muses",
+              "Arena": "Brawlers", "Market": "Keepers", "Pirate Restaurant": "Brawlers", "Host Club": "Muses",
+              "Alchemy Lab": "Analysts"}
+
+DEFAULT_DATA = dict(
+    gold=4.81e9, gold_time=0, live_gold=True, materials=43, spies=76090.0, items_min=0, items_hour=0, default_growth=8.0, default_suffix="B",
+    cca=10290.0, fish_bonus=70.0, fishing_bonus=0.0, fish_income=37800.0, factions={"Muses": 4.55, "Keepers": 21.3, "Brawlers": 1.5, "Analysts": 49.7, "Mavericks": 20.0},
+    buildings=[
+        _b("Hotel", 6, 1400, 5000, 53.04e9, 800, 1200, 120, 495, 70, 19, 502, [[1390, 51.1e9], [1400, 53.04e9]]),
+        _b("Rental Store", 1, 1050, 4000, 211.44e6, 600, 800, 50, 255, 70, 18.8, 537, [[1040, 202.85e6], [1050, 211.44e6]]),
+        _b("Administration Hall", 2, 1465, 4000, 2.96e9, 600, 800, 57, 390, 70, 49.7, 542, [[1455, 2.85e9], [1465, 2.96e9]]),
+        _b("Cruise Port", 8, 625, 4000, 4.15e9, 600, 800, 87, 115, 70, 4.5, 518, [[615, 3.88e9], [625, 4.15e9]]),
+        _b("Arena", 15, 455, 3000, 6.78e9, 400, 600, 51, 325, 70, 1.5, 518, [[445, 6.27e9], [455, 6.78e9]]),
+        _b("Market", 10, 391, 3000, 1.95e9, 400, 600, 47, 125, 70, 18.8, 537, [[391, 1.95e9]]),
+        _b("Pirate Restaurant", 3, 1009, 4000, 1.39e9, 600, 800, 65, 240, 70, 1.5, 518, [[999, 1.33e9], [1009, 1.39e9]]),
+        _b("Host Club", 4, 734, 4000, 1.17e9, 600, 800, 72, 85, 70, 4.5, 518, [[724, 1.11e9], [734, 1.17e9]]),
+        _b("Alchemy Lab", 20, 274, 3000, 3.11e9, 400, 600, 55, 0, 70, 49.7, 542, [[264, 2.69e9], [274, 3.11e9]]),
+    ],
+)
+
+ANY = "Any"   # cible « any class »
+OLD_ANY = "Toutes"
+NO_BUILDING = "— none —"
+
+def _h(name, faction, level, ability, ab_target, e1_target, e2_target, building, e1=20.0, e2=30.0):
+    return dict(name=name, faction=faction, level=level, ability=float(ability), ability_target=ab_target,
+                e1=e1, e1_target=e1_target, e2=e2, e2_target=e2_target, building=building)
+
+DEFAULT_HEROES = [
+    _h("Kalmi", "Mavericks", 299, 190, "Mavericks", "Mavericks", "Mavericks", "Hotel"),
+    _h("Priscilla", "Analysts", 183, 105, "Analysts", "Analysts", "Analysts", "Alchemy Lab"),
+    _h("Velzaria", "Keepers", 18, 100, "Keepers", "Keepers", "Keepers", "Market"),
+    _h("Vane", "Keepers", 203, 120, "Keepers", "Keepers", "Keepers", "Market"),
+    _h("Rin", "Brawlers", 200, 110, "Brawlers", "Pirate Restaurant", "Brawlers", "Pirate Restaurant"),
+    _h("Aveline", "Analysts", 200, 140, "Analysts", "Analysts", "Analysts", "Alchemy Lab"),
+    _h("Poppy", "Mavericks", 200, 170, ANY, ANY, ANY, "Arena"),
+    _h("Romilda", "Keepers", 200, 75, "Keepers", "Market", "Keepers", "Market"),
+    _h("Kailani", "Muses", 200, 65, "Muses", "Cruise Port", "Muses", "Cruise Port"),
+    _h("Whoona", "Analysts", 200, 60, "Analysts", "Administration Hall", "Analysts", "Administration Hall"),
+    _h("Rae", "Mavericks", 200, 60, "Mavericks", "Mermaid Pub", "Mavericks", "Hotel"),
+    _h("Joy", "Mavericks", 200, 55, "Mavericks", "Hotel", "Mavericks", "Hotel"),
+    _h("Daisy", "Brawlers", 200, 55, "Brawlers", "Arena", "Brawlers", "Arena"),
+    _h("Marielle", "Keepers", 200, 40, "Keepers", "Rental Store", "Keepers", "Rental Store"),
+    _h("Lavern", "Analysts", 200, 40, "Analysts", "Administration Hall", "Analysts", "Administration Hall"),
+    _h("Airi", "Muses", 200, 35, "Muses", "Host Club", "Muses", "Host Club"),
+    _h("Teevie", "Mavericks", 200, 40, "Mavericks", "Hotel", "Mavericks", "Hotel"),
+    _h("Setsu", "Brawlers", 200, 35, "Brawlers", "Pirate Restaurant", "Brawlers", "Pirate Restaurant"),
+]
+DEFAULT_DATA["heroes"] = DEFAULT_HEROES
+
+# Catalogue de tout ce qui existe dans le jeu (connu à ce jour) : ce qui manque dans les données est ajouté
+# au démarrage en état « verrouillé » (pas encore débloqué), à compléter le jour où on le débloque.
+CATALOG_HEROES = [   # (nom, qualité, classe)
+    ("Kalmi", "SSR", "Mavericks"), ("Priscilla", "SSR", "Analysts"), ("Velzaria", "SSR", "Keepers"),
+    ("Honey", "SSR", "Keepers"), ("Drax", "SSR", "Brawlers"), ("Aurelia", "SSR", "Keepers"),
+    ("Azura", "SSR", "Brawlers"), ("Captain Ava", "SSR", "Mavericks"), ("Celestina", "SSR", "Muses"),
+    ("Miss Lapin", "SSR", "Muses"), ("Shang Hongyao", "SSR", "Muses"), ("Ulrika", "SSR", "Brawlers"),
+    ("Vectra", "SSR", "Mavericks"), ("Wilhelmina", "SSR", "Analysts"),
+    ("Eydra", "UR", "Analysts"), ("Vittoria", "UR", "Mavericks"), ("Shuimu", "UR", "Keepers"),   # infos d'autres joueurs
+    ("Keto", "SSR", "Brawlers"), ("Gallea", "SSR", "Analysts"), ("Amalthea", "SSR", "Keepers"), ("Candice", "SSR", "Analysts"),
+    ("Vane", "SR", "Keepers"), ("Rin", "SR", "Brawlers"), ("Aveline", "SR", "Analysts"), ("Poppy", "SR", "Mavericks"),
+    ("Romilda", "R", "Keepers"), ("Kailani", "R", "Muses"), ("Whoona", "R", "Analysts"), ("Rae", "R", "Mavericks"),
+    ("Joy", "R", "Mavericks"), ("Daisy", "R", "Brawlers"),
+    ("Marielle", "N", "Keepers"), ("Lavern", "N", "Analysts"), ("Airi", "N", "Muses"), ("Teevie", "N", "Mavericks"),
+    ("Setsu", "N", "Brawlers"),
+]
+CATALOG_COMPANIONS = [   # (nom, qualité) ; les compagnons n'ont pas de classe
+    ("Yasmina", "SSR"), ("Serissa", "SSR"), ("Theona", "SSR"), ("Lumi", "SSR"),
+    ("Amelie", "SR"), ("Asami", "SR"), ("Lottie", "SR"), ("Fiora", "SR"), ("Mara Quinn", "SR"),
+    ("Felicity", "SR"), ("Fizzy", "SR"), ("Solange", "SR"), ("Winky", "SR"),
+    ("Talmirra", "R"), ("Lexi", "R"), ("Greta", "R"), ("Emily", "R"),
+    ("Ilsa", "R"), ("Irma", "R"), ("Shaya", "R"), ("Sia", "R"), ("Starla", "R"),
+    ("Moko", "N"), ("Thalia", "N"), ("Rogneda", "N"),
+    ("Heidi", "UR"), ("Velarisse", "UR"), ("Refrane", "SSR"), ("Sylmarin", "SSR"),   # infos d'autres joueurs
+]
+CATALOG_BUILDINGS = [   # (nom, classe) des bâtiments pas encore dans les données d'exemple
+    ("Mermaid Pub", "Mavericks"), ("Casino", "Muses"), ("Black Market", "Keepers"),
+    ("Wrestling Show", "Brawlers"), ("Museum", "Analysts"),
+    ("Glass Garden", "Analysts"),   # pas confirmé : Analysts ou Keepers
+    ("Cabaret", "Muses"), ("Hot Springs", "Mavericks"),   # pas confirmés
+]
+
+# Compagnons dont le lien (Bond) réduit le prix d'embauche d'une classe ; un seul par classe connu à ce jour
+COMPANION_DISCOUNT = {"Talmirra": "Muses", "Greta": "Brawlers", "Shaya": "Keepers"}
+BONDS = [("0 %", 0.0), ("5 % (Buddies / Acquaintances)", 5.0), ("10 % (Friends)", 10.0), ("15 % (Close Friends)", 15.0),
+         ("20 % (Sweethearts)", 20.0), ("25 % (Soulmates)", 25.0)]
+
+def hire_discounts(comps):
+    """Réduction (%) du prix d'embauche par classe, d'après les compagnons débloqués."""
+    out = {f: 0.0 for f in FACTIONS}
+    for c in comps:
+        if not c.get("locked") and c.get("disc_class") in out:
+            out[c["disc_class"]] += c.get("disc_pct", 0.0)
+    return {f: min(v, 95.0) for f, v in out.items()}
+
+def rescale_prices(data, ratios):
+    """Réduction changée : prix actuel et historique de chaque classe ramenés à la nouvelle réduction (les hausses
+    par achat restent justes). ratios : {classe: facteur}. Renvoie les indices des bâtiments à vérifier."""
+    changed = []
+    for i, b in enumerate(data["buildings"]):
+        r = ratios.get(b["faction"], 1.0)
+        if abs(r - 1) < 1e-9:
+            continue
+        b["history"] = [[e, p * r] for e, p in b.get("history", [])]
+        if b["price"] > 0:
+            b["price"] *= r
+            b["price_estimated"] = True
+            if not b.get("locked"):
+                changed.append(i)
+    return changed
+
+def merge_catalog(d):
+    """Ajoute, verrouillés, les héros et compagnons du catalogue absents des données (une seule fois chacun :
+    un élément supprimé à la main ne revient pas)."""
+    seen = set(d.setdefault("catalog_added", []))
+    heroes, comps = d.setdefault("heroes", []), d.setdefault("companions", [])
+    have_h = {h["name"].lower() for h in heroes}
+    have_c = {c["name"].lower() for c in comps}
+    have_b = {b["name"].lower() for b in d.setdefault("buildings", [])}
+    for name, faction in CATALOG_BUILDINGS:
+        key = "building:" + name
+        if name.lower() not in have_b and key not in seen:
+            b = _b(name, 0, 0, 1000, 0.0, 100, 200, 0, 0, 0, 0, 0, [])   # valeurs à recopier du jeu au déblocage
+            b.update(faction=faction, locked=True)
+            d["buildings"].append(b)
+        seen.add(key)
+    for name, rarity, faction in CATALOG_HEROES:
+        key = "hero:" + name
+        if name.lower() not in have_h and key not in seen:
+            h = _h(name, faction, 1, 100, faction, faction, faction, "")   # valeurs de départ : +100 %, +20 %, +30 % (sa classe)
+            h.update(rarity=rarity, locked=True)
+            heroes.append(h)
+        seen.add(key)
+    for name, rarity in CATALOG_COMPANIONS:
+        key = "comp:" + name
+        if name.lower() not in have_c and key not in seen:
+            comps.append(dict(name=name, rarity=rarity, bonus={f: 0.0 for f in FACTIONS}, locked=True))
+        seen.add(key)
+    for c in comps:   # classe de réduction connue ; le palier reste à 0 % tant qu'il n'est pas saisi
+        if "disc_class" not in c:
+            c["disc_class"] = COMPANION_DISCOUNT.get(c["name"], "")
+            c.setdefault("disc_pct", 0.0)
+    d["catalog_added"] = sorted(seen)
+
+# ----------------------------------------------------------------------------- nombres
+SUFFIX = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
+
+def parse_amount(text):
+    """'51.1B', '51,1 b', '202.85M', '10120', '49,7%' -> float"""
+    t = str(text).strip().upper().replace(" ", "").replace(" ", "").replace("%", "").replace("+", "")
+    t = t.replace("/SEC", "").replace("/S", "")
+    if not t:
+        raise ValueError("empty")
+    factor = 1.0
+    if t[-1] in SUFFIX:
+        factor, t = SUFFIX[t[-1]], t[:-1]
+    t = t.replace(",", ".")
+    return float(t) * factor
+
+DEFAULT_SUFFIX = ["B"]  # unité supposée pour un montant d'or tapé sans lettre (réglable en haut)
+NO_SUFFIX = "none"
+
+def parse_gold(text):
+    """Montant d'or : comme parse_amount, mais un nombre sans lettre prend l'unité par défaut (ex. 34.5 -> 34.5B)."""
+    t = str(text).strip().upper()
+    suf = DEFAULT_SUFFIX[0]
+    if t and t[-1].isdigit() and suf in SUFFIX:
+        t += suf
+    return parse_amount(t)
+
+def parse_or(text, default):
+    try:
+        return parse_amount(text)
+    except ValueError:
+        return default
+
+def fmt_gold(x):
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return "—"
+    sign = "-" if x < 0 else ""
+    x = abs(x)
+    for suf, val in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if x >= val:
+            return f"{sign}{x / val:.2f} {suf}"
+    return f"{sign}{x:.0f}"
+
+def fmt_int(x):
+    return f"{x:,.0f}".replace(",", " ")
+
+def fmt_num(x, dec=1):
+    return f"{x:.{dec}f}"
+
+def fmt_duration(seconds):
+    if seconds < 60:
+        return f"{seconds:.0f} s"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / 86400:.1f} days"
+
+# ----------------------------------------------------------------------------- calculs
+def multiplier(b):
+    upgrades = b["level"] - 100
+    others = b["crew"] + b["fish"] + b["alliance"] + b["trophy"] + b["fishing"] + upgrades
+    return (1 + b["companions"] / 100) * (1 + others / 100)
+
+def base_income(b):
+    return b["per_emp"] * b["employees"] + b["cca"] + b["trophy_flat"] + b["fishing_flat"]
+
+LOCK_TEXT = "Locked (not unlocked yet in game: ignored in all calculations)"
+
+def locked(x):
+    """Bâtiment, héros ou compagnon pas encore débloqué dans le jeu : gardé mais ignoré dans les calculs."""
+    return bool(x and x.get("locked"))
+
+def income(b):
+    return 0.0 if locked(b) else base_income(b) * multiplier(b)
+
+def hire_gain(b):
+    return 0.0 if locked(b) else 10 * b["per_emp"] * multiplier(b)
+
+def can_hire(b):
+    return b["employees"] + 10 <= b["max_emp"] and hire_gain(b) > 0 and b["price"] > 0
+
+def payback_days(b, price=None):
+    g = hire_gain(b)
+    return (price if price is not None else b["price"]) / g / 86400 if g > 0 else math.inf
+
+UPG_LEVEL_STEPS = [(800, 400), (200, 200), (0, 100)]   # niv. 1 100 %, niv. 2 200 %, puis +200 % jusqu'à 800 %, puis +400 % (800 -> 1200)
+UPG_COST_MULT = 2        # le coût en matériaux double
+UPG_EMP_STEP = 1000      # le nombre max d'employés augmente de 1000
+
+def next_level_for(level):
+    """Bonus du niveau suivant prévu : même règle pour tous les bâtiments."""
+    return level + next(step for start, step in UPG_LEVEL_STEPS if level >= start)
+
+def apply_upgrade(b):
+    """Amélioration faite : nouveau niveau, puis niveau suivant, coût et employés max prévus par la règle."""
+    b["level"] = b["next_level"]
+    b["next_level"] = next_level_for(b["level"])
+    b["upg_cost"] = b["upg_cost"] * UPG_COST_MULT
+    b["max_emp"] = int(b["max_emp"] + UPG_EMP_STEP)
+
+def upgrade_prefill(data, b):
+    """Valeurs proposées après l'amélioration de b, apprises des améliorations déjà saisies (data["upg_log"]) :
+    bonus suivant et coût vus quand un bâtiment a atteint ce niveau, sinon la règle (coût ×2, +1000 employés).
+    Renvoie (nouveau niveau, bonus suivant, coût, employés max, source)."""
+    lvl = b["next_level"]
+    log = [r for r in data.get("upg_log", []) if r["level"] == lvl]
+    nxt, cost, emp, src = next_level_for(lvl), b["upg_cost"] * UPG_COST_MULT, b["max_emp"] + UPG_EMP_STEP, "rule"
+    if log:
+        r = log[-1]
+        same = [x for x in log if x["old_cost"] == b["upg_cost"]]
+        nxt = r["next"]
+        cost = same[-1]["cost"] if same else b["upg_cost"] * r["cost"] / r["old_cost"]
+        emp = b["max_emp"] + (r["max_emp"] - r["old_max_emp"])
+        src = r["name"]
+    return lvl, nxt, int(round(cost)), int(emp), src
+
+def upgrade_gain(b):
+    if locked(b) or b["next_level"] <= b["level"]:
+        return 0.0
+    return base_income(b) * (1 + b["companions"] / 100) * (b["next_level"] - b["level"]) / 100
+
+# ----- modèle de prix par paliers
+# Le prix « Hire » est multiplié par un facteur fixe à chaque employé, et ce facteur change à des paliers
+# d'employés communs à tous les bâtiments (vers 515, 656, 817, 1200, 1740 ...). Le facteur de chaque nombre
+# d'employés est appris sur les relevés de TOUS les bâtiments (testé sur 221 achats : erreur moyenne 0,3 %,
+# contre 1,1 % pour l'ancien modèle en puissance par bâtiment).
+TAIL_SPAN = 100      # employés pris en compte pour prolonger la hausse au-delà du dernier relevé
+MIN_SEG = 5          # relevés trop rapprochés ignorés (le prix affiché est arrondi)
+_PRICE_MODEL = [None]   # cumul des log-hausses par employé, recalculé à chaque modification des données
+
+def _rounding(p):
+    """Erreur relative du prix affiché par le jeu (2 décimales : « 1.52B » est moins précis que « 55.37B »)."""
+    for unit in (1e12, 1e9, 1e6, 1e3):
+        if p >= unit:
+            return 0.005 / (p / unit)
+    return 0.5 / max(p, 1.0)
+
+def price_segments(data):
+    """(employés début, fin, log-hausse par employé) entre relevés successifs de chaque bâtiment."""
+    segs = []
+    for b in data["buildings"]:
+        h = sorted({int(e): p for e, p in b.get("history", []) if p > 0 and e > 0}.items())
+        for (e1, p1), (e2, p2) in zip(h, h[1:]):
+            if e2 - e1 >= MIN_SEG and p2 > p1:   # un prix qui ne monte pas est une erreur de saisie : ignoré
+                w = 1.0 / ((e2 - e1) * (_rounding(p1) ** 2 + _rounding(p2) ** 2))   # relevés proches et précis favorisés
+                segs.append((e1, e2, math.log(p2 / p1) / (e2 - e1), w))
+    return segs
+
+def build_price_model(data):
+    """Hausse par employé = médiane pondérée (relevés proches et précis favorisés) des relevés qui couvrent ce nombre d'employés ;
+    sans relevé : celle du nombre d'employés couvert le plus proche."""
+    segs = price_segments(data)
+    if not segs:
+        return None
+    top = max([int(b["max_emp"]) for b in data["buildings"]] + [s[1] for s in segs]) + 20
+    bins = [[] for _ in range(top)]
+    for e1, e2, g, w in segs:
+        for e in range(e1, min(e2, top)):
+            bins[e].append((g, w))
+    rate = [None] * top
+    for e, lst in enumerate(bins):
+        if lst:
+            lst.sort()
+            half, acc = sum(w for _, w in lst) / 2, 0.0
+            for g, w in lst:
+                acc += w
+                if acc >= half:
+                    rate[e] = g
+                    break
+    known = [e for e in range(top) if rate[e] is not None]
+    import bisect
+    hi = known[-1]
+    tail = sorted(rate[e] for e in known if e > hi - TAIL_SPAN)
+    tail_rate = tail[len(tail) // 2]   # au-delà du dernier relevé : hausse médiane des derniers employés connus
+    for e in range(top):
+        if rate[e] is None and e > hi:
+            rate[e] = tail_rate
+        elif rate[e] is None:
+            j = bisect.bisect_left(known, e)
+            cands = [known[k] for k in (j - 1, j) if 0 <= k < len(known)]
+            rate[e] = rate[min(cands, key=lambda x: abs(x - e))]
+    cum = [0.0]
+    for g in rate:
+        cum.append(cum[-1] + g)
+    return cum
+
+def _cum_at(cum, e):
+    n = len(cum) - 1
+    e = max(0, e)
+    return cum[e] if e <= n else cum[n] + (e - n) * (cum[n] - cum[n - 1])
+
+def project_price(b, price, emp_from, emp_to, default_pct):
+    """Prix « Hire » prévu quand le bâtiment passe de emp_from à emp_to employés."""
+    cum = _PRICE_MODEL[0]
+    if cum is not None:
+        return price * math.exp(_cum_at(cum, int(emp_to)) - _cum_at(cum, int(emp_from)))
+    return price * (1 + default_pct / 100) ** ((emp_to - emp_from) / 10)  # aucun relevé : hausse par défaut
+
+def growth(b, default_pct):
+    """Hausse du prochain achat (facteur) au nombre d'employés actuel, et si elle vient de relevés."""
+    e = b["employees"]
+    return project_price(b, 1.0, e, e + 10, default_pct), _PRICE_MODEL[0] is not None
+
+def total_income(data):
+    return sum(income(b) for b in data["buildings"]) + data["spies"]  # le Fish farm n'est pas compté par le jeu
+
+# ----------------------------------------------------------------------------- héros
+def target_matches(target, b):
+    return target == ANY or target == b["faction"] or target == b["name"]
+
+def hero_bonus(h, b):
+    """Bonus (%) que le héros donne au bâtiment : capacité + effet 1 (niv. 50) + effet 2 (niv. 200), si la cible correspond."""
+    s = h["ability"] if target_matches(h["ability_target"], b) else 0.0
+    if h["level"] >= 50 and target_matches(h["e1_target"], b):
+        s += h["e1"]
+    if h["level"] >= 200 and target_matches(h["e2_target"], b):
+        s += h["e2"]
+    return s
+
+def crew_value(b):
+    """Or/s rapporté par 1 % de Crewmates dans ce bâtiment."""
+    return base_income(b) * (1 + b["companions"] / 100) / 100
+
+def hero_gain(h, b):
+    return 0.0 if locked(h) or locked(b) else hero_bonus(h, b) * crew_value(b)
+
+# Commerce Ability : chaque niveau ajoute +5 % au bonus du héros ; coût en points de talent (stock commun)
+TALENT_STEP = 5.0
+TALENT_MAX = 300
+
+def talent_cost(level):
+    """Points pour passer du niveau `level` au suivant (relevés du jeu : 2->2, 4->3, 9->5, 15->8, 21->10, 29->12)."""
+    return level // 2 + 1 if level <= 15 else level // 4 + 5
+
+def talent_gain(h, b):
+    """Or/s gagné par un niveau de Commerce Ability, le héros restant dans ce bâtiment."""
+    if b is None or locked(h) or locked(b) or not target_matches(h["ability_target"], b):
+        return 0.0
+    return TALENT_STEP * crew_value(b)
+
+def talent_plan(data, points, levels):
+    """Répartit les points niveau par niveau : à chaque fois, le meilleur gain par point qu'on peut encore payer.
+    levels : {indice du héros: niveau actuel}. Renvoie ({indice: niveaux ajoutés}, points dépensés, gain/s)."""
+    by_name = {b["name"]: b for b in data["buildings"]}
+    gains = {i: talent_gain(data["heroes"][i], by_name.get(data["heroes"][i].get("building"))) for i in levels}
+    cur, add, spent, gain = dict(levels), {}, 0, 0.0
+    while True:
+        best = None
+        for i, lv in cur.items():
+            c = talent_cost(lv)
+            if gains[i] <= 0 or lv >= TALENT_MAX or spent + c > points:
+                continue
+            r = gains[i] / c
+            if best is None or r > best[0]:
+                best = (r, i, c)
+        if best is None:
+            return add, spent, gain
+        _, i, c = best
+        cur[i] += 1
+        add[i] = add.get(i, 0) + 1
+        spent += c
+        gain += gains[i]
+
+SLOT_STEPS = [(50, 2), (200, 3), (800, 4), (5000, 5)]   # 1 place au départ, puis 2e à 50 employés, 3e à 200, 4e à 800, 5e à 5000
+
+def default_slots(b):
+    n = 1
+    for emp, slots in SLOT_STEPS:
+        if b["employees"] >= emp:
+            n = slots
+    return n
+
+def next_slot(b):
+    """(employés requis, n° de la place) de la prochaine place de héros, ou None."""
+    return next(((emp, slots) for emp, slots in SLOT_STEPS if b["employees"] < emp), None)
+
+def _hungarian(cost):
+    """Affectation de coût minimal (lignes <= colonnes). Renvoie la colonne choisie pour chaque ligne."""
+    n, m = len(cost), len(cost[0])
+    INF = float("inf")
+    u, v, p, way = [0.0] * (n + 1), [0.0] * (m + 1), [0] * (m + 1), [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0], j0 = i, 0
+        minv, used = [INF] * (m + 1), [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = p[j0], INF, 0
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j], way[j] = cur, j0
+                    if minv[j] < delta:
+                        delta, j1 = minv[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    res = [None] * n
+    for j in range(1, m + 1):
+        if p[j]:
+            res[p[j] - 1] = j - 1
+    return res
+
+def best_assignment(data):
+    """Meilleur bâtiment pour chaque héros (gain total maximal en respectant les places).
+    Renvoie une liste de noms de bâtiment (ou None si le héros ne rapporte rien nulle part)."""
+    heroes, buildings = data.get("heroes", []), data["buildings"]
+    if not heroes:
+        return []
+    cols = [b for b in buildings for _ in range(int(b.get("slots", default_slots(b))))] + [None] * len(heroes)
+    cost = []
+    for h in heroes:
+        row = []
+        for b in cols:
+            if b is None:
+                row.append(0.0)
+            else:
+                g = hero_gain(h, b)
+                if g > 0 and b["name"] == h.get("building"):
+                    g *= 1 + 1e-6   # à gain égal, on ne déplace pas le héros
+                row.append(-g)
+        cost.append(row)
+    res = _hungarian(cost)
+    return [cols[j]["name"] if cols[j] is not None and -cost[i][j] > 0 else None for i, j in enumerate(res)]
+
+def plan(data, steps=30):
+    """Suite des prochaines embauches, la plus rentable d'abord, en tenant compte de la hausse des prix."""
+    state = []
+    for i, b in enumerate(data["buildings"]):
+        state.append(dict(i=i, price=b["price"], emp=b["employees"]))
+    out, cum = [], 0.0
+    for _ in range(steps):
+        best = None
+        for s in state:
+            b = data["buildings"][s["i"]]
+            if s["emp"] + 10 > b["max_emp"] or hire_gain(b) <= 0 or s["price"] <= 0:
+                continue
+            pb = payback_days(b, s["price"])
+            if best is None or pb < best[0]:
+                best = (pb, s)
+        if best is None:
+            break
+        pb, s = best
+        b = data["buildings"][s["i"]]
+        cum += s["price"]
+        out.append(dict(i=s["i"], name=b["name"], price=s["price"], gain=hire_gain(b), payback=pb, cum=cum))
+        s["price"] = project_price(b, s["price"], s["emp"], s["emp"] + 10, data["default_growth"])
+        s["emp"] += 10
+    return out
+
+def spend_all(data, budget, max_steps=5000):
+    """Dépense tout le budget : à chaque étape, l'embauche la plus rentable qu'on peut encore payer."""
+    state = []
+    for i, b in enumerate(data["buildings"]):
+        state.append(dict(i=i, price=b["price"], emp=b["employees"]))
+    steps, left = [], budget
+    for _ in range(max_steps):
+        best = None
+        for st in state:
+            b = data["buildings"][st["i"]]
+            if st["emp"] + 10 > b["max_emp"] or hire_gain(b) <= 0 or st["price"] <= 0 or st["price"] > left:
+                continue
+            pb = payback_days(b, st["price"])
+            if best is None or pb < best[0]:
+                best = (pb, st)
+        if best is None:
+            break
+        st = best[1]
+        steps.append((st["i"], st["price"]))
+        left -= st["price"]
+        st["price"] = project_price(b, st["price"], st["emp"], st["emp"] + 10, data["default_growth"])
+        st["emp"] += 10
+    return steps, left
+
+# ----------------------------------------------------------------------------- persistance
+def load_data():
+    if DATA_FILE.exists():
+        try:
+            d = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            for k, v in DEFAULT_DATA.items():
+                d.setdefault(k, copy.deepcopy(v))
+            for f in FACTIONS:
+                d["factions"].setdefault(f, 0.0)
+            merge_catalog(d)
+            apply_globals(d)
+            return d
+        except Exception:
+            messagebox.showwarning("Data", "The data file could not be read: default data reloaded.")
+    d = copy.deepcopy(DEFAULT_DATA)
+    merge_catalog(d)
+    apply_globals(d)
+    return d
+
+def apply_globals(data):
+    if "companions_f" not in data:   # migration : Companions devient un bonus par faction (valeur la plus récente = la plus haute)
+        comp = {}
+        for b in data["buildings"]:
+            fa = b.get("faction") if b.get("faction") in FACTIONS else FACTION_OF.get(b["name"], "Keepers")
+            comp[fa] = max(comp.get(fa, 0.0), b.get("companions", 0.0))
+        data["companions_f"] = comp
+    for f in FACTIONS:
+        data["companions_f"].setdefault(f, 0.0)
+    for h in data.get("heroes", []):   # migration : interface passée en anglais
+        for k in ("ability_target", "e1_target", "e2_target"):
+            if h.get(k) == OLD_ANY:
+                h[k] = ANY
+    if data.get("default_suffix") == "aucune":
+        data["default_suffix"] = NO_SUFFIX
+    if any(not locked(c) for c in data.get("companions", [])):   # compagnons saisis : Companions de chaque faction = somme exacte
+        for f in FACTIONS:
+            data["companions_f"][f] = float(sum(c["bonus"].get(f, 0.0) for c in data["companions"] if not locked(c)))
+    _apply_globals(data)
+    _PRICE_MODEL[0] = build_price_model(data)
+
+def _apply_globals(data):
+    """Recopie dans chaque bâtiment les bonus communs : Crewmate Commerce Ability, Fish Farm, Fishing Boost
+    et l'Alliance Boost de sa faction. Crewmates = somme des bonus des héros affectés au bâtiment."""
+    for b in data["buildings"]:
+        if b.get("faction") not in FACTIONS:
+            b["faction"] = FACTION_OF.get(b["name"], "Keepers")
+        b["alliance"] = data["factions"][b["faction"]]
+        b["companions"] = data["companions_f"][b["faction"]]
+        b["cca"] = data["cca"]
+        b["fish"] = data["fish_bonus"]
+        b["fishing"] = data["fishing_bonus"]
+        b["slots"] = default_slots(b)   # dépend du nombre d'employés
+        if data.get("heroes"):
+            b["crew"] = sum(hero_bonus(h, b) for h in data["heroes"] if h.get("building") == b["name"] and not locked(h))
+
+def log_validation(entries):
+    """Ajoute les validations de prix au journal (JSON Lines : un objet par ligne, le fichier ne fait que grandir)."""
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # le journal est un bonus : ne jamais bloquer l'application
+
+def save_data(data):
+    tmp = DATA_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(DATA_FILE)
+
+# ----------------------------------------------------------------------------- fenêtre d'édition
+FIELDS = [
+    ("Building", None),
+    ("name", "Name"), ("faction", "Faction"), ("per_emp", "Income per employee"), ("employees", "Current employees"),
+    ("max_emp", "Max employees"), ("price", "Hire ×10 price (e.g. 2.96B)"),
+    ("level", "Current level bonus (%)"), ("next_level", "Next level bonus (%)"),
+    ("upg_cost", "Upgrade cost (materials)"),
+    ("Income Bonus (%)", None),
+    ("trophy", "Trophy Boost"),
+    ("Basic Income (/s)", None),
+    ("trophy_flat", "Trophy Boost (/s)"), ("fishing_flat", "Fishing Boost (/s)"),
+]
+
+class EditDialog(tk.Toplevel):
+    def __init__(self, app, b, title, message=None):
+        super().__init__(app.root)
+        self.app, self.b, self.result = app, b, None
+        self.title(title)
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        row = 0
+        if message:
+            ttk.Label(frm, text=message, foreground="#b35c00", wraplength=420).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            row += 1
+        self.vars = {}
+        for key, label in FIELDS:
+            if label is None:
+                ttk.Label(frm, text=key, font=("Segoe UI", 10, "bold")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(8, 2))
+            else:
+                ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
+                v = tk.StringVar(value=self._show(key, b.get(key, 0)))
+                if key == "faction":
+                    ent = ttk.Combobox(frm, textvariable=v, values=FACTIONS, state="readonly", width=20)
+                    ent.bind("<<ComboboxSelected>>", lambda e: self._preview())
+                else:
+                    ent = ttk.Entry(frm, textvariable=v, width=22)
+                    ent.bind("<KeyRelease>", lambda e: self._preview())
+                ent.grid(row=row, column=1, sticky="w", pady=1)
+                self.vars[key] = v
+                if key == "price":
+                    row += 1
+                    self.price_note = ttk.Label(frm, text="", foreground="#b35c00")
+                    self.price_note.grid(row=row, column=0, columnspan=2, sticky="w")
+            row += 1
+        self.locked = tk.BooleanVar(value=locked(b))
+        ttk.Checkbutton(frm, text=LOCK_TEXT, variable=self.locked, command=self._preview).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(6, 0)); row += 1
+        ttk.Label(frm, text="Alliance Boost, Fish Farm, Fishing Boost and Crewmate Commerce Ability are shared: set them in the Buildings tab. "
+                       "Companions comes from the Companions tab, Crewmates from the heroes (Heroes tab).",
+                  foreground="#666", wraplength=420).grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 0)); row += 1
+        ttk.Separator(frm).grid(row=row, column=0, columnspan=2, sticky="ew", pady=8); row += 1
+        self.preview = ttk.Label(frm, text="", font=("Segoe UI", 10, "bold"))
+        self.preview.grid(row=row, column=0, columnspan=2, sticky="w"); row += 1
+        ttk.Label(frm, text="Income shown in game (check, optional)").grid(row=row, column=0, sticky="w")
+        self.shown = tk.StringVar()
+        e = ttk.Entry(frm, textvariable=self.shown, width=22)
+        e.grid(row=row, column=1, sticky="w"); e.bind("<KeyRelease>", lambda ev: self._preview()); row += 1
+        self.check = ttk.Label(frm, text="", wraplength=420)
+        self.check.grid(row=row, column=0, columnspan=2, sticky="w"); row += 1
+        btns = ttk.Frame(frm); btns.grid(row=row, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.price_auto = False   # True quand le prix vient d'être calculé à partir des employés
+        self.vars["employees"].trace_add("write", lambda *a: self._employees_changed())
+        self.vars["price"].trace_add("write", lambda *a: self._price_typed())
+        self._preview()
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _employees_changed(self):
+        """Nombre d'employés modifié : prix « Hire » recalculé avec la hausse par achat du bâtiment."""
+        try:
+            emp = int(round(parse_amount(self.vars["employees"].get())))
+        except ValueError:
+            return
+        old_emp, old_price = self.b.get("employees", 0), self.b.get("price", 0)
+        if old_price <= 0:
+            return
+        if not self.price_auto and abs(parse_or(self.vars["price"].get(), old_price) - old_price) > 1e-6 * old_price:
+            return  # prix déjà saisi à la main : on n'y touche pas
+        new_price = project_price(self.b, old_price, old_emp, emp, self.app.data["default_growth"])
+        self._setting_price = True
+        self.vars["price"].set(fmt_gold(new_price).replace(" ", ""))
+        self._setting_price = False
+        self.price_auto = emp != old_emp
+        self.price_note.config(text="↑ price predicted from the employee count (correct it if the game differs)"
+                               if self.price_auto else "")
+
+    def _price_typed(self):
+        if not getattr(self, "_setting_price", False):
+            self.price_auto = False
+            self.price_note.config(text="")
+
+    @staticmethod
+    def _show(key, val):
+        if key in ("name", "faction"):
+            return val
+        if key == "price":
+            return fmt_gold(val).replace(" ", "")
+        return fmt_num(val, 2).rstrip("0").rstrip(".") if isinstance(val, float) else str(val)
+
+    def _read(self):
+        nb = copy.deepcopy(self.b)
+        for key, v in self.vars.items():
+            if key == "name":
+                nb[key] = v.get().strip() or "Unnamed"
+            elif key == "faction":
+                nb[key] = v.get() if v.get() in FACTIONS else "Keepers"
+            elif key == "price":
+                nb[key] = parse_gold(v.get())
+            else:
+                nb[key] = parse_amount(v.get())
+        for k in ("employees", "max_emp"):
+            nb[k] = int(round(nb[k]))
+        nb["alliance"] = self.app.data["factions"][nb["faction"]]
+        nb["companions"] = self.app.data["companions_f"][nb["faction"]]
+        nb["locked"] = self.locked.get()
+        nb["cca"] = self.app.data["cca"]
+        nb["fish"] = self.app.data["fish_bonus"]
+        nb["fishing"] = self.app.data["fishing_bonus"]
+        return nb
+
+    def _preview(self):
+        try:
+            nb = self._read()
+        except ValueError:
+            self.preview.config(text="A value is not a valid number.", foreground="red")
+            return
+        inc = income(dict(nb, locked=False))   # aperçu calculé même si le bâtiment est verrouillé
+        self.preview.config(text=f"Computed income: {fmt_gold(inc)}/s ({fmt_int(inc)}/s)"
+                                 + ("  — locked: not counted" if nb["locked"] else ""), foreground="")
+        try:
+            shown = parse_amount(self.shown.get())
+            ecart = (inc / shown - 1) * 100
+        except (ValueError, ZeroDivisionError):
+            self.check.config(text="")
+            return
+        compare = (f"Compare with the game: Crewmates +{fmt_num(nb['crew'], 0)} %, Alliance Boost +{fmt_num(nb['alliance'], 2)} %, "
+                   f"Companions +{fmt_num(nb['companions'], 1)} %, Upgrades +{fmt_num(nb['level'] - 100, 0)} %, "
+                   f"Fish Farm +{fmt_num(nb['fish'], 0)} %, Basic Income {fmt_gold(base_income(nb))}/s.")
+        if abs(ecart) <= 0.1:   # le revenu affiché (« 8.59M ») est lui-même arrondi à ~0,06 %
+            self.check.config(text=f"Difference: {fmt_num(ecart, 2)} % — OK", foreground="#006100")
+        else:
+            self.check.config(text=f"Difference: {fmt_num(ecart, 2)} % — a bonus differs. " + compare
+                                   + " (Crewmates wrong → check the heroes' Commerce Ability; Companions wrong → check the Companions tab.)", foreground="red")
+
+    def _ok(self):
+        try:
+            nb = self._read()
+        except ValueError:
+            messagebox.showerror("Error", "One of the values is not a valid number.", parent=self)
+            return
+        if self.price_auto:
+            nb["price_estimated"] = True   # prix prévu : pas ajouté à l'historique des relevés
+        elif abs(nb["price"] - self.b.get("price", 0)) > 1e-6 * max(1, nb["price"]) or nb["employees"] != self.b.get("employees"):
+            if nb["price"] > 0 and (nb["price"] != self.b.get("price") or not self.b.get("price_estimated")):
+                nb.setdefault("history", []).append([nb["employees"], nb["price"]])
+                nb["price_estimated"] = False
+        self.result = nb
+        self.destroy()
+
+# ----------------------------------------------------------------------------- fenêtre d'édition d'un héros
+RARITIES = ["UR", "SSR", "SR", "R", "N"]   # qualité des héros, de la meilleure à la plus basse
+NO_RARITY = "—"
+
+HERO_FIELDS = [("name", "Name"), ("rarity", "Rarity"), ("faction", "Faction"), ("level", "Level"),
+               ("ability", "Commerce Ability: bonus (%)"), ("ability_target", "   … for"),
+               ("e1", "Effect 1 (level 50): bonus (%)"), ("e1_target", "   … for"),
+               ("e2", "Effect 2 (level 200): bonus (%)"), ("e2_target", "   … for"),
+               ("building", "Current building")]
+
+class HeroDialog(tk.Toplevel):
+    def __init__(self, app, h, title):
+        super().__init__(app.root)
+        self.app, self.h, self.result = app, h, None
+        self.title(title)
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        names = [b["name"] for b in app.data["buildings"]]
+        targets = [ANY] + FACTIONS + names
+        self.vars = {}
+        for row, (key, label) in enumerate(HERO_FIELDS):
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
+            val = h.get(key, "")
+            if key == "building" and not val:
+                val = NO_BUILDING
+            v = tk.StringVar(value=fmt_num(val, 1).replace(".0", "") if isinstance(val, float) else str(val))
+            if key == "rarity":
+                v.set(val if val in RARITIES else NO_RARITY)
+                ent = ttk.Combobox(frm, textvariable=v, values=RARITIES + [NO_RARITY], state="readonly", width=22)
+            elif key == "faction":
+                ent = ttk.Combobox(frm, textvariable=v, values=FACTIONS, state="readonly", width=22)
+            elif key == "building":
+                ent = ttk.Combobox(frm, textvariable=v, values=[NO_BUILDING] + names, state="readonly", width=22)
+            elif key.endswith("_target"):
+                ent = ttk.Combobox(frm, textvariable=v, values=targets, width=22)   # modifiable : bâtiment pas encore débloqué
+            else:
+                ent = ttk.Entry(frm, textvariable=v, width=24)
+            ent.grid(row=row, column=1, sticky="w", pady=1)
+            v.trace_add("write", lambda *a: self._preview())
+            self.vars[key] = v
+        row = len(HERO_FIELDS)
+        self.locked = tk.BooleanVar(value=locked(h))
+        ttk.Checkbutton(frm, text=LOCK_TEXT, variable=self.locked, command=self._preview).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        row += 1
+        ttk.Label(frm, text=f"“{ANY}” = any class. A target can be a class or a specific building.",
+                  foreground="#666", wraplength=380).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.preview = ttk.Label(frm, text="", font=("Segoe UI", 10, "bold"), wraplength=380)
+        self.preview.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        btns = ttk.Frame(frm); btns.grid(row=row + 2, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self._preview()
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _read(self):
+        nh = copy.deepcopy(self.h)
+        for key, v in self.vars.items():
+            val = v.get().strip()
+            if key in ("level", "ability", "e1", "e2"):
+                nh[key] = parse_amount(val)
+            elif key == "building":
+                nh[key] = "" if val == NO_BUILDING else val
+            elif key == "rarity":
+                nh[key] = val if val in RARITIES else ""
+            else:
+                nh[key] = val or (ANY if key.endswith("_target") else "Unnamed")
+        nh["level"] = int(round(nh["level"]))
+        nh["locked"] = self.locked.get()
+        return nh
+
+    def _preview(self):
+        try:
+            nh = self._read()
+        except ValueError:
+            self.preview.config(text="A value is not a valid number.", foreground="red")
+            return
+        b = next((b for b in self.app.data["buildings"] if b["name"] == nh["building"]), None)
+        if nh["locked"]:
+            self.preview.config(text="Locked: this hero is ignored in the calculations.", foreground="")
+        elif b is None:
+            self.preview.config(text="No building: this hero earns nothing.", foreground="")
+        else:
+            self.preview.config(text=f"In {b['name']}: +{fmt_num(hero_bonus(nh, b), 0)} % → +{fmt_int(hero_gain(nh, b))}/s",
+                                foreground="")
+
+    def _ok(self):
+        try:
+            self.result = self._read()
+        except ValueError:
+            messagebox.showerror("Error", "One of the values is not a valid number.", parent=self)
+            return
+        self.destroy()
+
+# ----------------------------------------------------------------------------- compagnons (bonus Companions par faction)
+COMP_ORDER = ["Keepers", "Analysts", "Brawlers", "Mavericks", "Muses"]   # ordre des icônes dans le jeu
+
+class CompanionDialog(tk.Toplevel):
+    def __init__(self, app, c, title):
+        super().__init__(app.root)
+        self.c, self.result = c, None
+        self.title(title)
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Name").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.name = tk.StringVar(value=c.get("name", ""))
+        e = ttk.Entry(frm, textvariable=self.name, width=20)
+        e.grid(row=0, column=1, sticky="w", pady=1)
+        e.focus_set()
+        ttk.Label(frm, text="Rarity").grid(row=1, column=0, sticky="w", padx=(0, 10))
+        self.rarity = tk.StringVar(value=c.get("rarity") if c.get("rarity") in RARITIES else NO_RARITY)
+        ttk.Combobox(frm, textvariable=self.rarity, values=RARITIES + [NO_RARITY], state="readonly", width=17).grid(
+            row=1, column=1, sticky="w", pady=1)
+        self.vars = {}
+        for r, f in enumerate(COMP_ORDER, start=2):
+            ttk.Label(frm, text=f"{f} (%)").grid(row=r, column=0, sticky="w", padx=(0, 10))
+            v = tk.StringVar(value=fmt_num(c.get("bonus", {}).get(f, 0.0), 1).replace(".0", ""))
+            ttk.Entry(frm, textvariable=v, width=10).grid(row=r, column=1, sticky="w", pady=1)
+            self.vars[f] = v
+        ttk.Label(frm, text="Values from “Companion's Abilities” (icons: quill = Keepers, book = Analysts,\n"
+                            "swords = Brawlers, masks = Mavericks, lips = Muses).", foreground="#666").grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(frm, text="Hiring discount: class").grid(row=8, column=0, sticky="w", padx=(0, 10), pady=(8, 0))
+        self.disc_class = tk.StringVar(value=c.get("disc_class") or NO_BUILDING)
+        ttk.Combobox(frm, textvariable=self.disc_class, values=[NO_BUILDING] + COMP_ORDER, state="readonly", width=28).grid(
+            row=8, column=1, sticky="w", pady=(8, 1))
+        ttk.Label(frm, text="Hiring discount: bond").grid(row=9, column=0, sticky="w", padx=(0, 10))
+        self.disc_pct = tk.StringVar(value=next((t for t, v in BONDS if v == c.get("disc_pct", 0.0)), BONDS[0][0]))
+        ttk.Combobox(frm, textvariable=self.disc_pct, values=[t for t, _ in BONDS], state="readonly", width=28).grid(
+            row=9, column=1, sticky="w", pady=1)
+        ttk.Label(frm, text="Only for companions whose Bond reduces hiring costs (“Buddy Discount”).", foreground="#666").grid(
+            row=10, column=0, columnspan=2, sticky="w")
+        self.locked = tk.BooleanVar(value=locked(c))
+        ttk.Checkbutton(frm, text=LOCK_TEXT, variable=self.locked).grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        btns = ttk.Frame(frm); btns.grid(row=12, column=0, columnspan=2, pady=(10, 0))
+        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _ok(self):
+        try:
+            bonus = {f: parse_amount(v.get() or "0") for f, v in self.vars.items()}
+        except ValueError:
+            messagebox.showerror("Error", "One of the values is not a valid number.", parent=self)
+            return
+        r = self.rarity.get()
+        cls = self.disc_class.get()
+        self.result = dict(name=self.name.get().strip() or "Unnamed", rarity=r if r in RARITIES else "", bonus=bonus,
+                           locked=self.locked.get(), disc_class=cls if cls in FACTIONS else "",
+                           disc_pct=dict(BONDS).get(self.disc_pct.get(), 0.0) if cls in FACTIONS else 0.0)
+        self.destroy()
+
+# ----------------------------------------------------------------------------- achats réellement faits (mode « tout dépenser »)
+class BoughtDialog(tk.Toplevel):
+    """Combien d'achats ont vraiment été faits pour chaque bâtiment (si l'or a manqué avant la fin)."""
+    def __init__(self, app, steps):
+        super().__init__(app.root)
+        self.app, self.result = app, None
+        self.title("Purchases made")
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="If you ran out of gold, enter the employee count shown in game:",
+                  font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        planned = {}
+        for i, _ in steps:
+            planned[i] = planned.get(i, 0) + 1
+        self.vars = {}
+        for row, (i, n) in enumerate(planned.items(), start=1):
+            b = app.data["buildings"][i]
+            ttk.Label(frm, text=b["name"]).grid(row=row, column=0, sticky="w", padx=(0, 10))
+            v = tk.StringVar(value=str(b["employees"] + 10 * n))
+            ttk.Entry(frm, textvariable=v, width=8).grid(row=row, column=1, sticky="w", pady=1)
+            ttk.Label(frm, text=f"employees   (before: {b['employees']}, all bought: {b['employees'] + 10 * n})",
+                      foreground="#666").grid(row=row, column=2, sticky="w", padx=(8, 0))
+            self.vars[i] = (v, b["employees"], 10 * n)
+        row = len(planned) + 1
+        ttk.Label(frm, text="Gold left in game (optional)").grid(row=row, column=0, sticky="w", pady=(10, 0))
+        self.gold = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.gold, width=12).grid(row=row, column=1, columnspan=2, sticky="w", pady=(10, 0))
+        self.err = ttk.Label(frm, text="", foreground="red")
+        self.err.grid(row=row + 1, column=0, columnspan=3, sticky="w")
+        btns = ttk.Frame(frm); btns.grid(row=row + 2, column=0, columnspan=3, pady=(8, 0))
+        ttk.Button(btns, text="Confirm", style="Go.TButton", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _ok(self):
+        counts = {}
+        try:
+            for i, (v, before, maxi) in self.vars.items():
+                emp = int(round(parse_amount(v.get())))   # état réel du jeu : plus ou moins que prévu accepté
+                if emp < 0:
+                    raise ValueError
+                counts[i] = emp - before
+            g = self.gold.get().strip()
+            gold = parse_gold(g) if g else None
+        except ValueError:
+            self.err.config(text="Invalid value (employees: a whole number; gold like 1.12B).")
+            return
+        self.result = (counts, gold)
+        self.destroy()
+
+# ----------------------------------------------------------------------------- amélioration : valeurs suivantes lues en jeu
+class UpgradeDialog(tk.Toplevel):
+    """Après une amélioration : bonus suivant, coût en matériaux et employés max affichés en jeu (pré-remplis)."""
+    def __init__(self, app, b, lvl, nxt, cost, emp, src):
+        super().__init__(app.root)
+        self.result = None
+        self.title(f"Upgrade — {b['name']}")
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{b['name']} is now at {fmt_num(lvl, 0)} %. Enter what the game shows for the next upgrade:",
+                  font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self.vars = []
+        rows = [("Next level bonus (%)", nxt, f"current: {fmt_num(lvl, 0)} %"),
+                ("Upgrade cost (materials)", cost, f"before: {int(b['upg_cost'])}"),
+                ("Max employees", emp, f"before: {int(b['max_emp'])}")]
+        for r, (lab, val, hint) in enumerate(rows, start=1):
+            ttk.Label(frm, text=lab).grid(row=r, column=0, sticky="w", padx=(0, 10))
+            v = tk.StringVar(value=str(int(val)))
+            e = ttk.Entry(frm, textvariable=v, width=10)
+            e.grid(row=r, column=1, sticky="w", pady=1)
+            if r == 1:
+                e.focus_set()
+            ttk.Label(frm, text=hint, foreground="#666").grid(row=r, column=2, sticky="w", padx=(8, 0))
+            self.vars.append(v)
+        note = (f"Pre-filled from {src}, which already reached {fmt_num(lvl, 0)} %." if src != "rule"
+                else "Pre-filled by the default rule (no building reached this level yet): check it in game.")
+        ttk.Label(frm, text=note, foreground="#666").grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.err = ttk.Label(frm, text="", foreground="red")
+        self.err.grid(row=5, column=0, columnspan=3, sticky="w")
+        btns = ttk.Frame(frm); btns.grid(row=6, column=0, columnspan=3, pady=(8, 0))
+        ttk.Button(btns, text="Confirm upgrade", style="Go.TButton", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.lvl = lvl
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _ok(self):
+        try:
+            nxt, cost, emp = (int(round(parse_amount(v.get()))) for v in self.vars)
+            if nxt < self.lvl or cost <= 0 or emp <= 0:
+                raise ValueError
+        except ValueError:
+            self.err.config(text="Invalid value (next bonus ≥ current bonus, cost and employees > 0).")
+            return
+        self.result = (nxt, cost, emp)
+        self.destroy()
+
+# ----------------------------------------------------------------------------- contrats (employé ajouté dans un bâtiment au hasard)
+class ContractsDialog(tk.Toplevel):
+    """Nombre de contrats utilisés + nouveaux employés de chaque bâtiment ; le total ajouté doit correspondre."""
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app, self.result = app, None
+        self.title("Contracts used")
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Contracts used").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.count = tk.StringVar()
+        ent = ttk.Entry(frm, textvariable=self.count, width=8)
+        ent.grid(row=0, column=1, sticky="w")
+        ent.focus_set()
+        self.count.trace_add("write", lambda *a: self._update())
+        ttk.Label(frm, text="Then enter the employee count shown in game for the buildings that changed:",
+                  font=("Segoe UI", 10, "bold")).grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 6))
+        self.vars = {}
+        open_b = [(i, b) for i, b in enumerate(app.data["buildings"]) if not locked(b)]
+        for r, (i, b) in enumerate(open_b, start=2):
+            ttk.Label(frm, text=b["name"]).grid(row=r, column=0, sticky="w", padx=(0, 10))
+            v = tk.StringVar(value=str(b["employees"]))
+            ttk.Entry(frm, textvariable=v, width=8).grid(row=r, column=1, sticky="w", pady=1)
+            lab = ttk.Label(frm, text="", foreground="#666")
+            lab.grid(row=r, column=2, sticky="w", padx=(8, 0))
+            v.trace_add("write", lambda *a: self._update())
+            self.vars[i] = (v, b["employees"], b["max_emp"], lab)
+        row = len(self.vars) + 2
+        self.status = ttk.Label(frm, text="", font=("Segoe UI", 10, "bold"))
+        self.status.grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        btns = ttk.Frame(frm); btns.grid(row=row + 1, column=0, columnspan=3, pady=(8, 0))
+        ttk.Button(btns, text="Confirm", style="Go.TButton", command=self._ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self._update()
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _read(self):
+        """(nouveaux employés par bâtiment modifié, total ajouté, nombre de contrats ou None) ; ValueError si invalide."""
+        new, added = {}, 0
+        for i, (v, before, maxi, lab) in self.vars.items():
+            e = int(v.get().strip())
+            if not before <= e <= maxi:
+                raise ValueError
+            if e != before:
+                new[i] = e
+                added += e - before
+        c = self.count.get().strip()
+        return new, added, (int(c) if c else None)
+
+    def _update(self):
+        for v, before, maxi, lab in self.vars.values():
+            try:
+                d = int(v.get().strip()) - before
+                lab.config(text=f"+{d}" if d > 0 else "", foreground="#006100" if 0 < d and before + d <= maxi else "red")
+            except ValueError:
+                lab.config(text="?", foreground="red")
+        try:
+            new, added, count = self._read()
+        except ValueError:
+            self.status.config(text="Invalid value (employees between current and max, whole numbers).", foreground="red")
+            return
+        if count is None:
+            self.status.config(text=f"Employees added: {added}", foreground="")
+        elif added == count:
+            self.status.config(text=f"✓ Employees added: {added} / {count}", foreground="#006100")
+        else:
+            self.status.config(text=f"Employees added: {added} / {count} — {abs(count - added)} "
+                                    f"{'missing' if added < count else 'too many'}", foreground="#b35c00")
+
+    def _ok(self):
+        try:
+            new, added, count = self._read()
+        except ValueError:
+            return
+        if not new:
+            self.destroy()
+            return
+        if count is not None and added != count and not messagebox.askyesno(
+                "Contracts", f"You added {added} employees but used {count} contracts. Save anyway?", parent=self):
+            return
+        self.result = new
+        self.destroy()
+
+# ----------------------------------------------------------------------------- points de talent (Commerce Ability)
+class TalentDialog(tk.Toplevel):
+    """Niveaux de Commerce Ability des héros + points disponibles -> où mettre les points."""
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app, self.result = app, None
+        d = app.data
+        self.title("Commerce Books — Commerce Ability")
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        top = ttk.Frame(frm); top.grid(row=0, column=0, columnspan=10, sticky="w")
+        ttk.Label(top, text="Commerce Books available").pack(side="left")
+        self.points = tk.StringVar(value=str(int(d.get("talent_points", 0))))
+        e = ttk.Entry(top, textvariable=self.points, width=8)
+        e.pack(side="left", padx=8)
+        e.focus_set()
+        ttk.Label(frm, text="Each level adds +5 % to the hero's Commerce Ability. Enter each hero's ability level "
+                            "(e.g. “Head for Business IV 19/300” → 19). Gains are for the hero's current building.",
+                  foreground="#666", wraplength=900).grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 8))
+        heads = ("Hero", "Plan", "Rarity", "Lv.", "Building", "Ability", "Ability lv.", "Next cost (books)", "Gain / level", "Gain / book")
+        for c, h in enumerate(heads):
+            ttk.Label(frm, text=h, style="Head.TLabel").grid(row=2, column=c, sticky="w", padx=6)
+        self.bg = ttk.Style().lookup("TFrame", "background") or self.cget("bg")
+        font = ("Segoe UI", 9)
+
+        def cell(r, c, text="", anchor="w", **kw):
+            # tk.Label : fond modifiable pour surligner la ligne d'un héros qui reçoit des points
+            lab = tk.Label(frm, text=text, anchor=anchor, font=kw.pop("font", font), bg=self.bg, padx=6, **kw)
+            lab.grid(row=r, column=c, sticky="nsew")
+            return lab
+        by_name = {b["name"]: b for b in d["buildings"]}
+        heroes = d.get("heroes", [])
+        # comme dans le jeu : qualité (UR d'abord), puis niveau du héros, puis nom
+        rank = lambda h: RARITIES.index(h["rarity"]) if h.get("rarity") in RARITIES else len(RARITIES)
+        order = sorted((i for i in range(len(heroes)) if not locked(heroes[i])),
+                       key=lambda i: (rank(heroes[i]), -heroes[i]["level"], heroes[i]["name"]))
+        self.rows = {}
+        for r, i in enumerate(order, start=3):
+            h = heroes[i]
+            b = by_name.get(h.get("building"))
+            g = talent_gain(h, b)
+            cells = [cell(r, 0, h["name"]),
+                     cell(r, 2, h.get("rarity") or NO_RARITY), cell(r, 3, str(h["level"]), "e"),
+                     cell(r, 4, b["name"] if b else NO_BUILDING), cell(r, 5, f"+{fmt_num(h['ability'], 0)} %", "e")]
+            plan_l = cell(r, 1, font=("Segoe UI", 10, "bold"), fg="#006100")
+            lv = h.get("ability_lvl")
+            v = tk.StringVar(value="" if lv is None else str(int(lv)))
+            box = tk.Frame(frm, bg=self.bg)
+            box.grid(row=r, column=6, sticky="nsew")
+            ttk.Entry(box, textvariable=v, width=6).pack(side="left", padx=6, pady=1)
+            cost = cell(r, 7, anchor="e")
+            cells += [cell(r, 8, f"+{fmt_int(g)}/s" if g else "—", "e"), box, cost, plan_l]
+            per = cell(r, 9, anchor="e")
+            cells.append(per)
+            v.trace_add("write", lambda *a: self._update())
+            self.rows[i] = (v, cost, per, plan_l, g, cells)
+        row = len(order) + 3
+        self.summary = ttk.Label(frm, text="", style="Mid.TLabel", wraplength=900, justify="left")
+        self.summary.grid(row=row, column=0, columnspan=10, sticky="w", pady=(10, 0))
+        btns = ttk.Frame(frm); btns.grid(row=row + 1, column=0, columnspan=10, pady=(10, 0))
+        self.b_apply = ttk.Button(btns, text="✓ I spent the books as advised", style="Go.TButton", command=self._apply)
+        self.b_apply.pack(side="left", padx=4)
+        ttk.Button(btns, text="Save levels and close", command=self._save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.points.trace_add("write", lambda *a: self._update())
+        self._update()
+        self.grab_set()
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _levels(self):
+        """{indice: niveau} des héros dont le niveau est renseigné ; ValueError si une case est invalide."""
+        out = {}
+        for i, (v, *_rest) in self.rows.items():
+            t = v.get().strip()
+            if t:
+                lv = int(t)
+                if not 0 <= lv <= TALENT_MAX:
+                    raise ValueError
+                out[i] = lv
+        return out
+
+    def _update(self):
+        self.plan = None
+        try:
+            levels = self._levels()
+            pts = int(self.points.get().strip() or 0)
+        except ValueError:
+            self.summary.config(text="Invalid value (whole numbers; level between 0 and 300).", foreground="red")
+            self.b_apply.state(["disabled"])
+            return
+        add, spent, gain = talent_plan(self.app.data, pts, levels)
+        for i, (v, cost, per, plan_l, g, cells) in self.rows.items():
+            if i in levels:
+                c = talent_cost(levels[i])
+                cost.config(text=str(c) if levels[i] < TALENT_MAX else "MAX")
+                per.config(text=f"{fmt_int(g / c)}/s" if g and levels[i] < TALENT_MAX else "—")
+            else:
+                cost.config(text="?")
+                per.config(text="enter level" if g else "—")
+            n = add.get(i, 0)
+            plan_l.config(text=f"+{n} lv → {levels[i] + n}" if n else "")
+            for w in cells:   # ligne surlignée si le héros reçoit des points
+                w.config(bg="#c6efce" if n else self.bg)
+        missing = [self.app.data["heroes"][i]["name"] for i, r in self.rows.items() if i not in levels and r[4] > 0]
+        txt = (f"➜ Spend {spent} of {pts} Commerce Books: +{fmt_int(gain)}/s" if add else
+               "Not enough Commerce Books for any level." if levels else "Enter the heroes' ability levels.")
+        if missing:
+            txt += "\nLevel missing for: " + ", ".join(missing) + " (not included in the plan)."
+        self.summary.config(text=txt, foreground="#006100" if add else "")
+        self.b_apply.state(["!disabled"] if add else ["disabled"])
+        self.plan = (levels, add, pts - spent)
+
+    def _save(self):
+        if self.plan is None:
+            return
+        levels, _, _ = self.plan
+        self.result = (levels, {}, int(self.points.get().strip() or 0))
+        self.destroy()
+
+    def _apply(self):
+        if self.plan is None:
+            return
+        self.result = self.plan
+        self.destroy()
+
+# ----------------------------------------------------------------------------- application
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.data = load_data()
+        self.undo_stack = []
+        self.pending = []
+        self.fix_vars = {}
+        self.fix_entries = {}
+        self.spend_budget = None
+        root.title("Laguna Rosa — Purchase optimizer")
+        root.geometry("1100x760")
+        root.minsize(950, 650)
+        style = ttk.Style()
+        style.configure("Big.TLabel", font=("Segoe UI", 15, "bold"))
+        style.configure("Mid.TLabel", font=("Segoe UI", 11))
+        style.configure("Head.TLabel", font=("Segoe UI", 10, "bold"))
+        style.configure("Treeview", rowheight=24)
+        style.configure("Go.TButton", font=("Segoe UI", 10, "bold"))
+        self._build_top()
+        nb = ttk.Notebook(root)
+        nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.tab_guide = ttk.Frame(nb, padding=10)
+        self.tab_build = ttk.Frame(nb, padding=10)
+        nb.add(self.tab_guide, text="  What to do?  ")
+        nb.add(self.tab_build, text="  Buildings  ")
+        self.tab_heroes = ttk.Frame(nb, padding=10)
+        nb.add(self.tab_heroes, text="  Heroes  ")
+        self.tab_comp = ttk.Frame(nb, padding=10)
+        nb.add(self.tab_comp, text="  Companions  ")
+        self._build_guide()
+        self._build_buildings()
+        self._build_heroes()
+        self._build_companions()
+        self.refresh()
+
+    # ---------- or en temps réel (estimé à partir du revenu)
+    def gold_now(self):
+        d = self.data
+        if not d.get("live_gold", True) or not d.get("gold_time"):
+            return d["gold"]
+        return d["gold"] + total_income(d) * max(0.0, time.time() - d["gold_time"])
+
+    def materialize_gold(self):
+        self.data["gold"] = self.gold_now()
+        self.data["gold_time"] = time.time()
+
+    # ---------- haut : or, objets, revenu
+    def _build_top(self):
+        top = ttk.Frame(self.root, padding=(10, 8))
+        top.pack(fill="x")
+        self.top_vars = {}
+        fields = [("gold", "Current gold", 11), ("materials", "Materials", 6), ("items_min", "1 min items", 6),
+                  ("items_hour", "1 h items", 6), ("spies", "Spies (/s)", 9), ("default_growth", "Default increase (%)", 5)]
+        for col, (key, label, w) in enumerate(fields):
+            ttk.Label(top, text=label).grid(row=0, column=col, sticky="w", padx=4)
+            v = tk.StringVar()
+            ent = tk.Entry(top, textvariable=v, width=w, font=("Segoe UI", 11), bg="#fff3c4", relief="solid", bd=1)
+            ent.grid(row=1, column=col, sticky="w", padx=4)
+            ent.bind("<Return>", lambda e, k=key: self._commit_top(k))
+            ent.bind("<FocusOut>", lambda e, k=key: self._commit_top(k))
+            self.top_vars[key] = (v, ent)
+        ttk.Button(top, text="↶ Undo last action", command=self.undo).grid(row=1, column=len(fields), padx=(20, 4))
+        opts = ttk.Frame(top)
+        opts.grid(row=0, column=len(fields), sticky="w", padx=(20, 4))
+        self.live_var = tk.BooleanVar(value=self.data.get("live_gold", True))
+        ttk.Checkbutton(opts, text="Live gold (estimated)", variable=self.live_var, command=self.on_toggle_live).pack(side="left")
+        ttk.Button(top, text="▣ Mini window", command=self.open_mini).grid(row=1, column=len(fields) + 1, padx=4)
+        ttk.Label(top, text="Default unit").grid(row=0, column=len(fields) + 2, sticky="w", padx=(12, 4))
+        DEFAULT_SUFFIX[0] = self.data.get("default_suffix", "B")
+        self.suffix_var = tk.StringVar(value=DEFAULT_SUFFIX[0])
+        cb = ttk.Combobox(top, textvariable=self.suffix_var, values=["K", "M", "B", "T", NO_SUFFIX], width=7, state="readonly")
+        cb.grid(row=1, column=len(fields) + 2, sticky="w", padx=(12, 4))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.on_suffix())
+        self.top_info = ttk.Label(top, text="", style="Mid.TLabel")
+        self.top_info.grid(row=2, column=0, columnspan=len(fields) + 1, sticky="w", padx=4, pady=(6, 0))
+
+    def _commit_top(self, key):
+        v, ent = self.top_vars[key]
+        try:
+            val = parse_gold(v.get()) if key == "gold" else parse_amount(v.get())
+            if key in ("materials", "items_min", "items_hour"):
+                val = int(round(val))
+        except ValueError:
+            ent.config(bg="#ffc7ce")
+            return
+        ent.config(bg="#fff3c4")
+        current = self.gold_now() if key == "gold" else self.data[key]
+        if key == "gold" and abs(val - current) < 0.005 * max(1.0, abs(current)):
+            return  # valeur affichée non modifiée
+        if val != current:
+            self.snapshot()
+            if key != "gold":
+                self.materialize_gold()
+            self.data[key] = val
+            if key == "gold":
+                self.data["gold_time"] = time.time()
+            self.save_refresh()
+
+    def on_suffix(self):
+        """Unité supposée quand on tape un montant d'or sans lettre (prix, or actuel)."""
+        DEFAULT_SUFFIX[0] = self.suffix_var.get()
+        self.data["default_suffix"] = DEFAULT_SUFFIX[0]
+        self.save_refresh()
+
+    # ---------- onglet guide
+    def _build_guide(self):
+        f = self.tab_guide
+        card = ttk.LabelFrame(f, text=" Next hire ", padding=10)
+        card.pack(fill="x")
+        self.g_title = ttk.Label(card, text="", style="Big.TLabel")
+        self.g_title.pack(anchor="w")
+        self.g_detail = ttk.Label(card, text="", style="Mid.TLabel", justify="left")
+        self.g_detail.pack(anchor="w", pady=(4, 8))
+        mode = ttk.Frame(card); mode.pack(anchor="w", pady=(0, 6))
+        self.spend_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(mode, text="“Spend all” mode: use all my current gold at once",
+                        variable=self.spend_var, command=self.on_toggle_spend).pack(side="left")
+        self.b_recalc = ttk.Button(mode, text="↻ Recalculate with my current gold", command=self.on_toggle_spend)
+        btns = ttk.Frame(card); btns.pack(anchor="w")
+        self.b_bought = ttk.Button(btns, text="✓ I bought it (10 employees)", style="Go.TButton", command=self.on_bought)
+        self.b_bought.pack(side="left", padx=(0, 6))
+        self.b_hour = ttk.Button(btns, text="✓ I used one 1 h item", command=lambda: self.on_item("items_hour", 3600))
+        self.b_hour.pack(side="left", padx=6)
+        self.b_min = ttk.Button(btns, text="✓ I used one 1 min item", command=lambda: self.on_item("items_min", 60))
+        self.b_min.pack(side="left", padx=6)
+        ttk.Button(btns, text="📜 Contracts used", command=self.on_contracts).pack(side="left", padx=6)
+        self.fix = ttk.Frame(card)
+        self.fix_built = None
+
+        up = ttk.LabelFrame(f, text=" Upgrade (materials) ", padding=10)
+        up.pack(fill="x", pady=(10, 0))
+        self.u_text = ttk.Label(up, text="", style="Mid.TLabel", justify="left")
+        self.u_text.pack(side="left", anchor="w")
+        self.b_upg = ttk.Button(up, text="✓ I upgraded", command=self.on_upgraded)
+        self.b_upg.pack(side="right")
+
+        lst = ttk.LabelFrame(f, text=" Upcoming purchases (price rises with each purchase) ", padding=6)
+        lst.pack(fill="both", expand=True, pady=(10, 0))
+        cols = ("n", "name", "price", "gain", "payback", "cum", "fin")
+        heads = ("#", "Building", "Price", "Gain (/s)", "Payback", "Cumulative cost", "Funding")
+        widths = (40, 190, 100, 100, 100, 110, 330)
+        self.plan_tree = ttk.Treeview(lst, columns=cols, show="headings", height=12)
+        for c, h, w in zip(cols, heads, widths):
+            self.plan_tree.heading(c, text=h)
+            self.plan_tree.column(c, width=w, anchor="w" if c in ("name", "fin") else "e")
+        sb = ttk.Scrollbar(lst, orient="vertical", command=self.plan_tree.yview)
+        self.plan_tree.configure(yscrollcommand=sb.set)
+        self.plan_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.plan_tree.tag_configure("gold", background="#c6efce")
+        self.plan_tree.tag_configure("items", background="#fff3c4")
+        self.plan_tree.tag_configure("wait", background="#f2f2f2")
+
+    # ---------- onglet bâtiments
+    def _build_buildings(self):
+        f = self.tab_build
+        glob = ttk.LabelFrame(f, text=" Shared bonuses (edit them here when they change in game) ", padding=8)
+        glob.pack(fill="x", pady=(0, 8))
+        self.glob_vars = {}
+        def entry(key, row, col, width=8):
+            v = tk.StringVar()
+            ent = tk.Entry(glob, textvariable=v, width=width, font=("Segoe UI", 11), bg="#fff3c4", relief="solid", bd=1)
+            ent.grid(row=row, column=col, sticky="w", padx=6, pady=1)
+            ent.bind("<Return>", lambda e, k=key: self._commit_glob(k))
+            ent.bind("<FocusOut>", lambda e, k=key: self._commit_glob(k))
+            self.glob_vars[key] = (v, ent)
+        for col, (key, label) in enumerate([("cca", "Crewmate Commerce Ability (/s)"), ("fish_bonus", "Fish Farm (%)"),
+                                            ("fishing_bonus", "Fishing Boost (%)")]):
+            ttk.Label(glob, text=label).grid(row=0, column=col, sticky="w", padx=6)
+            entry(key, 1, col, 12 if key == "cca" else 8)
+        ttk.Separator(glob, orient="vertical").grid(row=0, column=3, rowspan=3, sticky="ns", padx=10)
+        for c, fa in enumerate(FACTIONS):
+            ttk.Label(glob, text=fa, style="Head.TLabel").grid(row=0, column=5 + c, sticky="w", padx=6)
+        ttk.Label(glob, text="Alliance (%)").grid(row=1, column=4, sticky="w", padx=6)
+        for c, fa in enumerate(FACTIONS):   # Companions : onglet Companions (somme des compagnons)
+            entry(fa, 1, 5 + c)
+        cols = ("name", "faction", "emp", "price", "growth", "income", "gain", "payback", "upg")
+        heads = ("Building", "Faction", "Employees", "Price ×10", "Increase/purchase", "Income (/s)", "Hire gain (/s)",
+                 "Payback", "Upgrade (/s per material)")
+        widths = (170, 90, 90, 110, 100, 100, 120, 90, 160)
+        self.b_tree = ttk.Treeview(f, columns=cols, show="headings", height=18)
+        self.b_tree.tag_configure("locked", foreground="#999999")
+        for c, h, w in zip(cols, heads, widths):
+            self.b_tree.heading(c, text=h, command=lambda c=c: self.sort_by(self.b_tree, c))
+            self.b_tree.column(c, width=w, anchor="w" if c == "name" else "e")
+        self.b_tree.pack(fill="both", expand=True)
+        self.b_tree.bind("<Double-1>", lambda e: self.on_edit())
+        btns = ttk.Frame(f); btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Edit (or double-click)", command=self.on_edit).pack(side="left")
+        ttk.Button(btns, text="Add a building", command=self.on_add).pack(side="left", padx=6)
+        ttk.Button(btns, text="Delete", command=self.on_delete).pack(side="left")
+        self.b_total = ttk.Label(btns, text="", style="Head.TLabel")
+        self.b_total.pack(side="right")
+        ttk.Label(f, text="“(est.)” = price predicted by the program after a purchase. Correct it with the real in-game price when you can.",
+                  foreground="#666").pack(anchor="w", pady=(6, 0))
+
+    def _build_heroes(self):
+        f = self.tab_heroes
+        ttk.Label(f, text="Each hero gives their bonus (%) to the building they work in. The advice places heroes to "
+                          "maximize total income, within each building's slots.",
+                  foreground="#444", wraplength=1000).pack(anchor="w", pady=(0, 6))
+        self.h_summary = ttk.Label(f, text="", style="Mid.TLabel")
+        self.h_summary.pack(anchor="w", pady=(0, 6))
+        cols = ("name", "rarity", "faction", "level", "ability", "e1", "e2", "cur", "cur_gain", "adv", "adv_gain")
+        heads = ("Hero", "Rarity", "Faction", "Level", "Income bonus", "Effect 1 (lv. 50)", "Effect 2 (lv. 200)",
+                 "Current building", "Earns (/s)", "Advised building", "Would earn (/s)")
+        widths = (85, 50, 80, 50, 135, 165, 150, 140, 85, 140, 95)
+        box = ttk.Frame(f); box.pack(fill="both", expand=True)
+        self.h_tree = ttk.Treeview(box, columns=cols, show="headings", height=16)
+        for c, h, w in zip(cols, heads, widths):
+            self.h_tree.heading(c, text=h, command=lambda c=c: self.sort_by(self.h_tree, c))
+            self.h_tree.column(c, width=w, anchor="e" if c in ("level", "cur_gain", "adv_gain") else "w")
+        self.h_tree.tag_configure("move", background="#fff3c4")
+        self.h_tree.tag_configure("locked", foreground="#999999")
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.h_tree.yview)
+        self.h_tree.configure(yscrollcommand=sb.set)
+        self.h_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.h_tree.bind("<Double-1>", lambda e: self.on_edit_hero())
+        btns = ttk.Frame(f); btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Edit (or double-click)", command=self.on_edit_hero).pack(side="left")
+        ttk.Button(btns, text="Add a hero", command=self.on_add_hero).pack(side="left", padx=6)
+        ttk.Button(btns, text="Delete", command=self.on_delete_hero).pack(side="left")
+        ttk.Button(btns, text="📘 Commerce Books", command=self.on_talents).pack(side="left", padx=6)
+        ttk.Button(btns, text="✓ Move all as advised", style="Go.TButton",
+                   command=lambda: self.on_apply_advice(all_heroes=True)).pack(side="right")
+        ttk.Button(btns, text="✓ Move selection", command=lambda: self.on_apply_advice(all_heroes=False)).pack(side="right", padx=6)
+        self.h_slots = ttk.Label(f, text="", foreground="#444", wraplength=1050, justify="left")
+        self.h_slots.pack(anchor="w", pady=(8, 0))
+        ttk.Label(f, text="Yellow rows: heroes to move (none if everything is well placed). Click a column header to sort.",
+                  foreground="#666").pack(anchor="w", pady=(4, 0))
+
+    # ---------- compagnons
+    def _build_companions(self):
+        f = self.tab_comp
+        ttk.Label(f, text="Each companion adds a bonus to every class. The Companions bonus of a class is the sum over all "
+                          "your companions (used instead of the rounded “1.26K%” shown in game).",
+                  foreground="#444", wraplength=1000).pack(anchor="w", pady=(0, 6))
+        self.c_summary = ttk.Label(f, text="", style="Mid.TLabel", justify="left")
+        self.c_summary.pack(anchor="w", pady=(0, 6))
+        cols = ("name", "rarity") + tuple(COMP_ORDER) + ("total", "disc")
+        heads = ("Companion", "Rarity") + tuple(COMP_ORDER) + ("Total", "Hiring discount")
+        box = ttk.Frame(f); box.pack(fill="both", expand=True)
+        self.c_tree = ttk.Treeview(box, columns=cols, show="headings", height=16)
+        for c, h in zip(cols, heads):
+            self.c_tree.heading(c, text=h, command=lambda c=c: self.sort_by(self.c_tree, c))
+            self.c_tree.column(c, width=150 if c in ("name", "disc") else 60 if c == "rarity" else 100,
+                               anchor="w" if c in ("name", "rarity") else "e")
+        self.c_tree.tag_configure("locked", foreground="#999999")
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.c_tree.yview)
+        self.c_tree.configure(yscrollcommand=sb.set)
+        self.c_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.c_tree.bind("<Double-1>", lambda e: self.on_edit_companion())
+        btns = ttk.Frame(f); btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="Edit (or double-click)", command=self.on_edit_companion).pack(side="left")
+        ttk.Button(btns, text="Add a companion", command=self.on_add_companion).pack(side="left", padx=6)
+        ttk.Button(btns, text="Delete", command=self.on_delete_companion).pack(side="left")
+
+    def refresh_companions(self):
+        d = self.data
+        comps = d.get("companions", [])
+        self.c_tree.delete(*self.c_tree.get_children())
+        rank = lambda c: RARITIES.index(c["rarity"]) if c.get("rarity") in RARITIES else len(RARITIES)
+        for i in sorted(range(len(comps)), key=lambda i: (rank(comps[i]), comps[i]["name"])):
+            c = comps[i]
+            vals = [c["bonus"].get(f, 0.0) for f in COMP_ORDER]
+            self.c_tree.insert("", "end", iid=str(i), tags=("locked",) if locked(c) else (), values=(
+                               ("🔒 " if locked(c) else "") + c["name"], c.get("rarity") or NO_RARITY,
+                               *(f"+{fmt_num(v, 0)} %" for v in vals), f"+{fmt_num(sum(vals), 0)} %",
+                               f"{c['disc_class']} −{fmt_num(c.get('disc_pct', 0.0), 0)} %" if c.get("disc_class") else "—"))
+        if comps:
+            n_on = sum(1 for c in comps if not locked(c))
+            self.c_summary.config(text="Companions bonus used: " + "   •   ".join(
+                f"{f} +{fmt_num(d['companions_f'][f], 0)} %" for f in COMP_ORDER)
+                + f"   ({n_on} companions" + (f", {len(comps) - n_on} locked)" if n_on < len(comps) else ")"),
+                foreground="#006100")
+        else:
+            self.c_summary.config(text="No companions entered: Companions bonus used: " + "   •   ".join(
+                f"{f} +{fmt_num(d['companions_f'][f], 0)} %" for f in COMP_ORDER)
+                + ". Add your companions to get your real values.", foreground="#b35c00")
+        self.apply_sort(self.c_tree)
+
+    def selected_companion(self):
+        sel = self.c_tree.selection()
+        return int(sel[0]) if sel else None
+
+    def _discount_changed(self, old, new):
+        """Réduction d'embauche modifiée : demande si les prix du jeu viennent de bouger, et les recalcule si oui.
+        old / new : listes de compagnons avant et après. Renvoie {classe: facteur}, ou None si annulé."""
+        a, b = hire_discounts(old), hire_discounts(new)
+        ratios = {f: (1 - b[f] / 100) / (1 - a[f] / 100) for f in FACTIONS if abs(a[f] - b[f]) > 1e-9}
+        if not ratios:
+            return {}
+        txt = "\n".join(f"{f}: −{fmt_num(a[f], 0)} % → −{fmt_num(b[f], 0)} %  (Hire prices × {fmt_num(r, 3)})" for f, r in ratios.items())
+        ans = messagebox.askyesnocancel(
+            "Hiring discount", f"{txt}\n\nDid this discount just change in the game?\n\n"
+                               "Yes: the Hire prices of this class are recalculated (then check them).\n"
+                               "No: the prices in the app already include it, keep them.")
+        return None if ans is None else ratios if ans else {}
+
+    def _save_companions(self, comps):
+        ratios = self._discount_changed(self.data.get("companions", []), comps)
+        if ratios is None:
+            return
+        self.snapshot()
+        self.materialize_gold()
+        self.data["companions"] = comps
+        changed = rescale_prices(self.data, ratios)
+        for i in changed:
+            if i in self.pending:
+                self.pending.remove(i)
+            self.fix_vars.pop(i, None)
+        if changed:
+            self.pending = changed + self.pending
+            self.fix_built = None
+        self.save_refresh()
+
+    def on_edit_companion(self):
+        i = self.selected_companion()
+        if i is None:
+            return
+        c = self.data["companions"][i]
+        dlg = CompanionDialog(self, c, f"Edit — {c['name']}")
+        self.root.wait_window(dlg)
+        if dlg.result:
+            comps = list(self.data["companions"])
+            comps[i] = dlg.result
+            self._save_companions(comps)
+
+    def on_add_companion(self):
+        dlg = CompanionDialog(self, {}, "Add a companion")
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self._save_companions(self.data.get("companions", []) + [dlg.result])
+
+    def on_delete_companion(self):
+        i = self.selected_companion()
+        if i is None:
+            return
+        name = self.data["companions"][i]["name"]
+        if messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
+            self.snapshot()
+            self.materialize_gold()
+            del self.data["companions"][i]
+            self.save_refresh()
+
+    @staticmethod
+    def _effect_text(pct, target, level, need):
+        txt = f"+{fmt_num(pct, 0)} % {target}"
+        return txt if level >= need else f"🔒 {txt} (lv. {need})"
+
+    def refresh_heroes(self):
+        d = self.data
+        heroes = d.get("heroes", [])
+        by_name = {b["name"]: b for b in d["buildings"]}
+        advice = best_assignment(d)
+        self.h_advice = advice
+        self.h_tree.delete(*self.h_tree.get_children())
+        cur_tot = adv_tot = 0.0
+        moves = 0
+        order = sorted(range(len(heroes)), key=lambda i: -heroes[i]["ability"])
+        for i in order:
+            h = heroes[i]
+            cb = by_name.get(h.get("building"))
+            ab = by_name.get(advice[i]) if advice[i] else None
+            cg = hero_gain(h, cb) if cb else 0.0
+            ag = hero_gain(h, ab) if ab else 0.0
+            cur_tot += cg
+            adv_tot += ag
+            # tout changement de bâtiment est signalé, même s'il fait perdre un peu à ce héros (place libérée pour un autre)
+            move = (ab["name"] if ab else "") != (cb["name"] if cb else "") and not locked(h)
+            moves += move
+            tags = ("locked",) if locked(h) else ("move",) if move else ()
+            self.h_tree.insert("", "end", iid=str(i), tags=tags, values=(
+                h["name"], h.get("rarity") or NO_RARITY, h["faction"], h["level"], f"+{fmt_num(h['ability'], 0)} % {h['ability_target']}",
+                self._effect_text(h["e1"], h["e1_target"], h["level"], 50),
+                self._effect_text(h["e2"], h["e2_target"], h["level"], 200),
+                (cb["name"] + f" (+{fmt_num(hero_bonus(h, cb), 0)} %)") if cb else NO_BUILDING, fmt_int(cg),
+                "🔒 locked" if locked(h) else ("➜ " + ab["name"] if move else ab["name"]) if ab else "—", fmt_int(ag)))
+        if not heroes:
+            self.h_summary.config(text="No heroes. Add them with the “Add a hero” button.", foreground="")
+        elif moves:
+            self.h_summary.config(text=f"➜ {moves} hero(es) to move: +{fmt_gold(adv_tot - cur_tot)}/s "
+                                       f"(heroes: {fmt_gold(cur_tot)}/s → {fmt_gold(adv_tot)}/s).", foreground="#b35c00")
+        else:
+            self.h_summary.config(text=f"✓ Your heroes are already in the best place (they earn {fmt_gold(cur_tot)}/s).",
+                                  foreground="#006100")
+        parts = []
+        for b in d["buildings"]:
+            if locked(b):
+                continue
+            n = sum(1 for h in heroes if h.get("building") == b["name"] and not locked(h))
+            warn = " ⚠" if n > b.get("slots", 0) else ""
+            nxt = next_slot(b)
+            soon = f" (slot {nxt[1]} at {fmt_int(nxt[0])} emp., {fmt_int(nxt[0] - b['employees'])} to go)" if nxt and nxt[0] <= 800 else ""
+            parts.append(f"{b['name']} {n}/{b.get('slots', 0)}{warn}{soon}")
+        self.h_slots.config(text="Slots used: " + "   •   ".join(parts))
+        self.apply_sort(self.h_tree)
+
+    # ---------- tri des tableaux (clic sur une tête de colonne ; second clic = ordre inverse)
+    @staticmethod
+    def _sort_key(text):
+        t = str(text).replace("➜", "").replace("🔒", "").replace("(est.)", "").replace("(default)", "").strip()
+        if t in ("", "—", "MAX", NO_BUILDING):
+            return (2, 0.0, "")
+        if t in RARITIES:   # qualité : UR en premier
+            return (0, float(len(RARITIES) - RARITIES.index(t)), "")
+        head = t.split("/")[0].split("(")[0].strip()
+        for cut in (" %", " d", "%"):
+            head = head.split(cut)[0]
+        try:
+            num = parse_amount(head.replace(" ", "").replace("\u202f", "").replace("+", ""))
+            return (0, num, "")
+        except ValueError:
+            return (1, 0.0, t.lower())
+
+    @staticmethod
+    def _locked_last(tree):
+        """Les éléments verrouillés (pas encore débloqués) restent toujours en bas, quel que soit le tri."""
+        iids = tree.get_children("")
+        order = [i for i in iids if "locked" not in tree.item(i, "tags")] + [i for i in iids if "locked" in tree.item(i, "tags")]
+        for pos, iid in enumerate(order):
+            tree.move(iid, "", pos)
+
+    def sort_by(self, tree, col):
+        state = getattr(self, "sort_state", {})
+        cur = state.get(str(tree))
+        # premier clic : grands nombres d'abord, textes de A à Z ; second clic : inverse
+        first = col == "payback"   # rentabilité : la plus courte d'abord
+        state[str(tree)] = (col, not cur[1]) if cur and cur[0] == col else (col, first)
+        self.sort_state = state
+        self.apply_sort(tree)
+
+    def apply_sort(self, tree):
+        st = getattr(self, "sort_state", {}).get(str(tree))
+        if not st:
+            self._locked_last(tree)
+            return
+        col, rev = st
+        items = [(self._sort_key(tree.set(iid, col)), iid) for iid in tree.get_children("")]
+        numeric = any(k[0] == 0 for k, _ in items)
+        def key(x):
+            k = x[0]
+            if k[0] == 2:
+                return (1, 0, "")                      # cases vides toujours en bas
+            return (0, -k[1] if numeric else 0, k[2])  # nombres décroissants, textes A→Z
+        items.sort(key=key)
+        if rev:
+            filled = [x for x in items if x[0][0] != 2][::-1]
+            items = filled + [x for x in items if x[0][0] == 2]
+        for pos, (_, iid) in enumerate(items):
+            tree.move(iid, "", pos)
+        self._locked_last(tree)
+        for c in tree["columns"]:
+            base = tree.heading(c, "text").rstrip(" ▲▼")
+            tree.heading(c, text=base + ((" ▲" if rev else " ▼") if c == col else ""))
+
+    def selected_hero(self):
+        sel = self.h_tree.selection()
+        return int(sel[0]) if sel else None
+
+    def on_edit_hero(self):
+        i = self.selected_hero()
+        if i is None:
+            return
+        h = self.data["heroes"][i]
+        dlg = HeroDialog(self, h, f"Edit — {h['name']}")
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self.snapshot()
+            self.materialize_gold()
+            self.data["heroes"][i] = dlg.result
+            self.save_refresh()
+
+    def on_add_hero(self):
+        h = _h("New hero", "Keepers", 1, 0, "Keepers", "Keepers", "Keepers", "")
+        dlg = HeroDialog(self, h, "Add a hero")
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self.snapshot()
+            self.materialize_gold()
+            self.data.setdefault("heroes", []).append(dlg.result)
+            self.save_refresh()
+
+    def on_delete_hero(self):
+        i = self.selected_hero()
+        if i is None:
+            return
+        name = self.data["heroes"][i]["name"]
+        if messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
+            self.snapshot()
+            self.materialize_gold()
+            del self.data["heroes"][i]
+            self.save_refresh()
+
+    def on_talents(self):
+        """Points de talent : niveaux de Commerce Ability enregistrés, plan appliqué (+5 % par niveau)."""
+        dlg = TalentDialog(self)
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        levels, add, points_left = dlg.result
+        self.snapshot()
+        self.materialize_gold()
+        for i, lv in levels.items():
+            h = self.data["heroes"][i]
+            n = add.get(i, 0)
+            h["ability_lvl"] = lv + n
+            h["ability"] = h["ability"] + n * TALENT_STEP
+        self.data["talent_points"] = points_left
+        self.save_refresh()
+
+    def on_apply_advice(self, all_heroes):
+        advice = getattr(self, "h_advice", [])
+        idx = range(len(advice)) if all_heroes else [int(x) for x in self.h_tree.selection()]
+        changes = [(i, advice[i]) for i in idx if i < len(advice) and advice[i] and advice[i] != self.data["heroes"][i].get("building")]
+        if not changes:
+            return
+        self.snapshot()
+        self.materialize_gold()
+        for i, name in changes:
+            self.data["heroes"][i]["building"] = name
+        self.save_refresh()
+
+    # ---------- actions
+    def snapshot(self):
+        self.undo_stack.append((copy.deepcopy(self.data), list(self.pending)))
+        del self.undo_stack[:-50]
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        self.data, self.pending = self.undo_stack.pop()
+        self.fix_vars = {}
+        self.fix_built = None
+        self.save_refresh()
+
+    def on_toggle_live(self):
+        self.materialize_gold()
+        self.data["live_gold"] = bool(self.live_var.get())
+        self.save_refresh()
+
+    def _commit_glob(self, key):
+        v, ent = self.glob_vars[key]
+        try:
+            val = parse_amount(v.get())
+        except ValueError:
+            ent.config(bg="#ffc7ce")
+            return
+        ent.config(bg="#fff3c4")
+        if abs(val - self._glob_get(key)) > 1e-9:
+            self.snapshot()
+            self.materialize_gold()
+            if key in FACTIONS:
+                self.data["factions"][key] = val
+            else:
+                self.data[key] = val
+            self.save_refresh()
+
+    def _glob_get(self, key):
+        if key in FACTIONS:
+            return self.data["factions"][key]
+        return self.data[key]
+
+    def save_refresh(self):
+        apply_globals(self.data)
+        save_data(self.data)
+        self.refresh()
+
+    def apply_purchases(self, steps):
+        """Applique une suite d'embauches (indice, prix) : or, employés, prix prévus, prix à vérifier."""
+        self.snapshot()
+        self.materialize_gold()
+        bought = []
+        for step in steps:
+            i, price = step[0], step[1]
+            n = step[2] if len(step) > 2 else 10   # un « ×10 » achète moins de 10 employés si l'or manque
+            b = self.data["buildings"][i]
+            if price is None:   # achat hors plan (clic en trop) : prix courant prévu
+                price = b["price"] * n / 10
+            self.data["gold"] = max(0.0, self.data["gold"] - price)
+            b["price"] = project_price(b, b["price"], b["employees"], b["employees"] + n, self.data["default_growth"])
+            b["employees"] += n
+            b["price_estimated"] = True
+            if i not in bought:
+                bought.append(i)
+        for i in bought:
+            if i in self.pending:
+                self.pending.remove(i)
+            self.fix_vars.pop(i, None)
+        self.pending = bought + self.pending
+        self.fix_built = None
+        self.save_refresh()
+        if self.pending and self.pending[0] in self.fix_entries:
+            ent = self.fix_entries[self.pending[0]]
+            ent.focus_set()
+            ent.icursor("end")
+
+    def on_bought(self):
+        if self.spend_var.get():
+            steps, _ = spend_all(self.data, self.spend_budget or 0.0)
+            if not steps:
+                return
+            dlg = BoughtDialog(self, steps)
+            self.root.wait_window(dlg)
+            if dlg.result is None:
+                return
+            added, gold_left = dlg.result   # employés réellement ajoutés par bâtiment
+            done, left = [], dict(added)
+            for i, price in steps:   # dans l'ordre prévu : achats complets, puis un dernier partiel
+                n = min(10, left.get(i, 0))
+                if n > 0:
+                    done.append((i, price * n / 10, n))
+                    left[i] -= n
+            for i, rest in left.items():   # plus que prévu (clic en trop) : achats en plus au prix prévu
+                while rest > 0:
+                    n = min(10, rest)
+                    done.append((i, None, n))
+                    rest -= n
+            fewer = {i: n for i, n in left.items() if n < 0}   # moins qu'avant l'achat : on recale juste les employés
+            self.spend_var.set(False)
+            self.spend_budget = None
+            if done:
+                self.apply_purchases(done)
+            if fewer:
+                if not done:
+                    self.snapshot()
+                for i, n in fewer.items():
+                    b = self.data["buildings"][i]
+                    e2 = max(0, b["employees"] + n)
+                    if b["price"] > 0:
+                        b["price"] = project_price(b, b["price"], b["employees"], e2, self.data["default_growth"])
+                    b["employees"], b["price_estimated"] = e2, True
+                    if i not in self.pending:
+                        self.pending.append(i)
+                self.fix_built = None
+                self.save_refresh()
+            if gold_left is not None:
+                if not done and not fewer:
+                    self.snapshot()
+                self.data["gold"], self.data["gold_time"] = gold_left, time.time()
+                self.save_refresh()
+            return
+        p = plan(self.data, 1)
+        if p:
+            self.apply_purchases([(p[0]["i"], p[0]["price"])])
+
+    def on_contracts(self):
+        """Contrats utilisés : employés ajoutés au hasard ; prix « Hire » recalculés puis à vérifier."""
+        dlg = ContractsDialog(self)
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        self.snapshot()
+        self.materialize_gold()
+        changed = []
+        for i, emp in dlg.result.items():
+            b = self.data["buildings"][i]
+            if b["price"] > 0:
+                b["price"] = project_price(b, b["price"], b["employees"], emp, self.data["default_growth"])
+                b["price_estimated"] = True
+                changed.append(i)
+            b["employees"] = emp
+        for i in changed:
+            if i in self.pending:
+                self.pending.remove(i)
+            self.fix_vars.pop(i, None)
+        self.pending = changed + self.pending
+        self.fix_built = None
+        self.save_refresh()
+
+    def on_toggle_spend(self):
+        self.spend_budget = self.gold_now() if self.spend_var.get() else None
+        self.refresh()
+
+    def on_item(self, key, seconds):
+        if self.data[key] <= 0:
+            messagebox.showinfo("Items", "You have no item of this type left (update the quantity at the top).")
+            return
+        self.snapshot()
+        self.data[key] -= 1
+        self.materialize_gold()
+        self.data["gold"] += total_income(self.data) * seconds
+        self.save_refresh()
+
+    def on_fix_price(self, indices):
+        """Valide le prix « Hire » affiché dans le jeu pour ces bâtiments (ajouté à l'historique)."""
+        values = {}
+        for i in indices:
+            try:
+                values[i] = parse_gold(self.fix_vars[i].get())
+            except (ValueError, KeyError):
+                if i in self.fix_entries:
+                    self.fix_entries[i].configure(foreground="red")
+                return
+        for i, price in values.items():   # le prix monte à chaque embauche : un prix identique ou plus bas est suspect
+            b = self.data["buildings"][i]
+            prev = [p for e, p in b.get("history", []) if e < b["employees"]]
+            if prev and price <= prev[-1] and not messagebox.askyesno(
+                    "Price check", f"{b['name']}: {fmt_gold(price)} is not higher than the last confirmed price "
+                                   f"({fmt_gold(prev[-1])}) at fewer employees.\n\nIs this really the new Hire price shown in game?"):
+                return
+        self.snapshot()
+        self.materialize_gold()
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        log = []
+        for i, price in values.items():
+            b = self.data["buildings"][i]
+            hist = b.get("history", [])
+            last = hist[-1] if hist else None
+            if b.get("price_estimated") and b["price"] > 0:
+                model = _PRICE_MODEL[0] is not None
+                log.append({
+                    "date": now, "batiment": b["name"], "faction": b["faction"], "employes": b["employees"],
+                    "prix_prevu": round(b["price"]), "prix_reel": round(price),
+                    "ecart_pct": round((b["price"] / price - 1) * 100, 3),
+                    "modele": "paliers" if model else "hausse_defaut",
+                    "hausse_10_pct": round((growth(b, self.data["default_growth"])[0] - 1) * 100, 3),
+                    "hausse_defaut_pct": None if model else self.data["default_growth"],
+                    "dernier_releve": {"employes": last[0], "prix": round(last[1])} if last else None,
+                    "achats_depuis_dernier_releve": round((b["employees"] - last[0]) / 10, 1) if last else None,
+                    "groupe": len(values) > 1,
+                })
+            b["price"] = price
+            b["price_estimated"] = False
+            b.setdefault("history", []).append([b["employees"], price])
+            self.pending.remove(i)
+            self.fix_vars.pop(i, None)
+        log_validation(log)
+        self.fix_built = None
+        self.save_refresh()
+
+    def on_upgraded(self):
+        best = self.best_upgrade()
+        if not best:
+            return
+        i, b = best
+        if self.data["materials"] < b["upg_cost"]:
+            return
+        lvl, nxt, cost, emp, src = upgrade_prefill(self.data, b)
+        dlg = UpgradeDialog(self, b, lvl, nxt, cost, emp, src)
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        nxt, cost, emp = dlg.result
+        self.snapshot()
+        self.materialize_gold()
+        self.data["materials"] -= int(b["upg_cost"])
+        self.data.setdefault("upg_log", []).append(dict(
+            name=b["name"], level=lvl, next=nxt, old_cost=int(b["upg_cost"]), cost=cost,
+            old_max_emp=int(b["max_emp"]), max_emp=emp))
+        b["level"], b["next_level"], b["upg_cost"], b["max_emp"] = lvl, nxt, cost, emp
+        self.save_refresh()
+
+    def selected_index(self):
+        sel = self.b_tree.selection()
+        return int(sel[0]) if sel else None
+
+    def edit_building(self, i, message=None, snapshot=True):
+        b = self.data["buildings"][i]
+        dlg = EditDialog(self, b, f"Edit — {b['name']}", message)
+        self.root.wait_window(dlg)
+        if dlg.result:
+            if snapshot:
+                self.snapshot()
+            self.materialize_gold()
+            old, new = b["name"], dlg.result["name"]
+            if old != new:
+                for h in self.data.get("heroes", []):
+                    for k in ("building", "ability_target", "e1_target", "e2_target"):
+                        if h.get(k) == old:
+                            h[k] = new
+            self.data["buildings"][i] = dlg.result
+            self.save_refresh()
+
+    def on_edit(self):
+        i = self.selected_index()
+        if i is not None:
+            self.edit_building(i)
+
+    def on_add(self):
+        nb = _b("New building", 1, 0, 3000, 0.0, 100, 200, 0, 0, 70, 0, 0, [])
+        dlg = EditDialog(self, nb, "Add a building")
+        self.root.wait_window(dlg)
+        if dlg.result:
+            self.snapshot()
+            self.materialize_gold()
+            self.data["buildings"].append(dlg.result)
+            self.save_refresh()
+
+    def on_delete(self):
+        i = self.selected_index()
+        if i is None:
+            return
+        name = self.data["buildings"][i]["name"]
+        if messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
+            self.snapshot()
+            del self.data["buildings"][i]
+            for h in self.data.get("heroes", []):
+                if h.get("building") == name:
+                    h["building"] = ""
+            self.pending = []
+            self.save_refresh()
+
+    def best_upgrade(self):
+        best = None
+        for i, b in enumerate(self.data["buildings"]):
+            gain = upgrade_gain(b)
+            if gain <= 0 or b["upg_cost"] <= 0:
+                continue
+            per = gain / b["upg_cost"]
+            if best is None or per > best[0]:
+                best = (per, i, b)
+        return (best[1], best[2]) if best else None
+
+    # ---------- affichage
+    def refresh(self):
+        d = self.data
+        for key, (v, ent) in self.top_vars.items():
+            val = self.gold_now() if key == "gold" else d[key]
+            v.set(fmt_gold(val).replace(" ", "") if key in ("gold", "spies", "fish_income") else fmt_num(val, 1).replace(".0", "") if key == "default_growth" else str(int(val)))
+            ent.config(bg="#fff3c4")
+        self.refresh_live()
+        self.refresh_static()
+
+    def tick(self):
+        """Toutes les secondes : or estimé, conseil, mini-fenêtre ; liste des achats toutes les 10 s."""
+        self._ticks = getattr(self, "_ticks", 0) + 1
+        if self.data.get("live_gold", True):
+            v, ent = self.top_vars["gold"]
+            if self.root.focus_get() is not ent:
+                v.set(fmt_gold(self.gold_now()).replace(" ", ""))
+            self.refresh_live(update_list=(self._ticks % 10 == 0))
+        self.root.after(1000, self.tick)
+
+    def refresh_live(self, update_list=True):
+        d = self.data
+        gold_now = self.gold_now()
+        tot = total_income(d)
+        v_min, v_hour = tot * 60, tot * 3600
+        items_val = d["items_min"] * v_min + d["items_hour"] * v_hour
+        self.top_info.config(text=f"Total income: {fmt_gold(tot)}/s   •   one 1 min item = {fmt_gold(v_min)}   •   "
+                                  f"one 1 h item = {fmt_gold(v_hour)}   •   Gold + items: {fmt_gold(gold_now + items_val)}")
+
+        # prochaine embauche
+        p = plan(d, 40)
+        if self.spend_var.get():
+            self.b_recalc.pack(side="left", padx=10)
+            steps, left = spend_all(d, self.spend_budget or 0.0)
+            if not steps:
+                self.g_title.config(text="Spend all: nothing affordable with this gold.", foreground="#b35c00")
+                self.g_detail.config(text=f"Gold used: {fmt_gold(self.spend_budget or 0)}")
+                self.b_bought.state(["disabled"])
+            else:
+                per = {}
+                for i, price in steps:
+                    n, c = per.get(i, (0, 0.0))
+                    per[i] = (n + 1, c + price)
+                total = sum(c for _, c in per.values())
+                gain = sum(n * hire_gain(d["buildings"][i]) for i, (n, _) in per.items())
+                lines = [f"   • {d['buildings'][i]['name']}: {n} purchase(s) = {n * 10} employees  —  {fmt_gold(c)}"
+                         for i, (n, c) in per.items()]
+                self.g_title.config(text=f"➜ Spend all: {len(steps)} purchases for {fmt_gold(total)}", foreground="#006100")
+                self.g_detail.config(text="\n".join(lines) + f"\nGain: +{fmt_int(gain)}/s   •   Gold used: "
+                                     f"{fmt_gold(self.spend_budget)}   •   Left: {fmt_gold(left)}")
+                self.b_bought.state(["!disabled"])
+            self.b_bought.config(text="✓ I bought everything")
+        elif not p:
+            self.b_recalc.pack_forget()
+            self.b_bought.config(text="✓ I bought it (10 employees)")
+            self.g_title.config(text="No hire possible.")
+            self.g_detail.config(text="All buildings are maxed, or data is missing.")
+            self.b_bought.state(["disabled"])
+        else:
+            self.b_recalc.pack_forget()
+            self.b_bought.config(text="✓ I bought it (10 employees)")
+            s = p[0]
+            gold, price = gold_now, s["price"]
+            detail = (f"Price: {fmt_gold(price)}   •   Gain: +{fmt_int(s['gain'])}/s   •   "
+                      f"Paid back in {fmt_num(s['payback'])} days")
+            if gold >= price:
+                self.g_title.config(text=f"➜ Buy 10 employees at {s['name']}", foreground="#006100")
+                detail += f"\nGold after purchase: {fmt_gold(gold - price)}"
+                self.b_bought.state(["!disabled"])
+            else:
+                missing = price - gold
+                wait = missing / tot if tot > 0 else math.inf
+                n_min = math.ceil(missing / v_min) if v_min > 0 else 0
+                if wait <= 15 * 60:
+                    advice = f"wait about {fmt_duration(wait)}"
+                elif d["items_min"] >= n_min and n_min <= 10:
+                    advice = f"Use {n_min} 1 min item(s)"
+                elif d["items_hour"] > 0:
+                    advice = "Use one 1 h item"
+                elif d["items_min"] > 0:
+                    advice = f"Use 1 min items ({n_min} needed, you have {d['items_min']})"
+                else:
+                    advice = "No items left: wait"
+                self.g_title.config(text=f"You need {fmt_gold(missing)} more for {s['name']} — {advice}", foreground="#b35c00")
+                detail += f"\nOr wait about {fmt_duration(wait)} (normal income)."
+                self.b_bought.state(["!disabled"])
+            self.g_detail.config(text=detail)
+        self.b_hour.state(["!disabled"] if d["items_hour"] > 0 else ["disabled"])
+        self.b_min.state(["!disabled"] if d["items_min"] > 0 else ["disabled"])
+        self.update_mini(gold_now)
+        if not update_list:
+            return
+        self.plan_tree.delete(*self.plan_tree.get_children())
+        for k, s in enumerate(p, 1):
+            over = s["cum"] - gold_now
+            if over <= 0:
+                fin, tag = "With your gold", "gold"
+            elif over <= items_val:
+                n_h = math.ceil(over / v_hour) if v_hour else 0
+                fin, tag = f"With your items (≈ {n_h} 1 h item(s) in total)", "items"
+            else:
+                fin, tag = f"Missing {fmt_gold(over - items_val)} (≈ {fmt_duration((over - items_val) / tot)} wait)", "wait"
+            self.plan_tree.insert("", "end", values=(k, s["name"], fmt_gold(s["price"]), fmt_int(s["gain"]),
+                                                     f"{fmt_num(s['payback'])} d", fmt_gold(s["cum"]), fin), tags=(tag,))
+
+    def build_fix_rows(self):
+        """Une ligne par bâtiment acheté : prix prévu pré-rempli, à valider ou corriger."""
+        d = self.data
+        for w in self.fix.winfo_children():
+            w.destroy()
+        self.fix_entries = {}
+        self.fix_built = tuple(self.pending)
+        if not self.pending:
+            self.fix.pack_forget()
+            return
+        ttk.Label(self.fix, text="Check the new Hire prices in game (predicted below; correct if needed, "
+                                 "then confirm) — optional, makes the price increase more accurate:",
+                  foreground="#666").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        for r, i in enumerate(self.pending, 1):
+            b = d["buildings"][i]
+            if i not in self.fix_vars:
+                self.fix_vars[i] = tk.StringVar(value=fmt_gold(b["price"]).replace(" ", ""))
+            ttk.Label(self.fix, text=f"{b['name']}:").grid(row=r, column=0, sticky="w")
+            ent = ttk.Entry(self.fix, textvariable=self.fix_vars[i], width=12)
+            ent.grid(row=r, column=1, sticky="w", padx=6, pady=1)
+            ent.bind("<Return>", lambda e, i=i: self.on_fix_price([i]))
+            self.fix_entries[i] = ent
+            ttk.Button(self.fix, text="Confirm", command=lambda i=i: self.on_fix_price([i])).grid(row=r, column=2, sticky="w")
+        if len(self.pending) > 1:
+            ttk.Button(self.fix, text="✓ Confirm all", command=lambda: self.on_fix_price(list(self.pending))).grid(
+                row=len(self.pending) + 1, column=1, columnspan=2, sticky="w", padx=6, pady=(4, 0))
+        self.fix.pack(anchor="w", pady=(10, 0))
+
+    def refresh_static(self):
+        d = self.data
+        for key, (v, ent) in self.glob_vars.items():
+            val = self._glob_get(key)
+            v.set(fmt_num(val, 2).rstrip("0").rstrip("."))
+            ent.config(bg="#fff3c4")
+        tot = total_income(d)
+        self.pending = [i for i in self.pending if i < len(d["buildings"])]
+        if tuple(self.pending) != self.fix_built:
+            self.build_fix_rows()
+
+        # amélioration
+        best = self.best_upgrade()
+        if not best:
+            self.u_text.config(text="No upgrade entered (Buildings tab: next level bonus + cost).")
+            self.b_upg.state(["disabled"])
+        else:
+            i, b = best
+            per = upgrade_gain(b) / b["upg_cost"]
+            txt = (f"Best: {b['name']} ({fmt_num(b['level'], 0)} % → {fmt_num(b['next_level'], 0)} %) — "
+                   f"+{fmt_int(upgrade_gain(b))}/s for {int(b['upg_cost'])} materials ({fmt_int(per)}/s per material)")
+            if d["materials"] >= b["upg_cost"]:
+                txt = "➜ " + txt + "\nYou have enough materials: upgrade it."
+                self.b_upg.state(["!disabled"])
+            else:
+                txt += f"\nYou need {int(b['upg_cost'] - d['materials'])} more materials."
+                self.b_upg.state(["disabled"])
+            self.u_text.config(text=txt)
+
+        # onglet bâtiments
+        self.b_tree.delete(*self.b_tree.get_children())
+        for i, b in enumerate(d["buildings"]):
+            g, measured = growth(b, d["default_growth"])
+            gtxt = f"{fmt_num((g - 1) * 100)} %" + ("" if measured else " (default)")
+            ptxt = fmt_gold(b["price"]) + (" (est.)" if b.get("price_estimated") else "")
+            gain = hire_gain(b) if can_hire(b) else 0
+            upg = upgrade_gain(b) / b["upg_cost"] if b["upg_cost"] > 0 and upgrade_gain(b) > 0 else 0
+            if locked(b):
+                self.b_tree.insert("", "end", iid=str(i), tags=("locked",), values=(
+                    "🔒 " + b["name"], b["faction"], f"{b['employees']}/{b['max_emp']}", ptxt, gtxt, "locked", "—", "—", "—"))
+                continue
+            self.b_tree.insert("", "end", iid=str(i), values=(
+                b["name"], b["faction"], f"{b['employees']}/{b['max_emp']}", ptxt, gtxt, fmt_gold(income(b)),
+                fmt_int(gain) if gain else "MAX", f"{fmt_num(payback_days(b))} d" if gain else "—",
+                fmt_int(upg) if upg else "—"))
+        self.apply_sort(self.b_tree)
+        self.refresh_heroes()
+        self.refresh_companions()
+        self.b_total.config(text=f"Buildings: {fmt_gold(sum(income(b) for b in d['buildings']))}/s   •   "
+                                 f"Total with Spies: {fmt_gold(tot)}/s")
+
+
+
+
+def _open_mini(self):
+    if getattr(self, "mini", None) and self.mini.winfo_exists():
+        self.mini.lift()
+        return
+    m = tk.Toplevel(self.root)
+    m.title("Laguna — mini")
+    m.attributes("-topmost", True)
+    m.attributes("-alpha", 0.92)
+    m.resizable(False, False)
+    frm = ttk.Frame(m, padding=8)
+    frm.pack(fill="both", expand=True)
+    self.m_gold = ttk.Label(frm, text="", font=("Segoe UI", 16, "bold"))
+    self.m_gold.pack(anchor="w")
+    self.m_next = ttk.Label(frm, text="", font=("Segoe UI", 10), wraplength=300, justify="left")
+    self.m_next.pack(anchor="w", pady=(2, 6))
+    row = ttk.Frame(frm)
+    row.pack(anchor="w")
+    ttk.Button(row, text="✓ Bought", command=self.on_bought).pack(side="left")
+    ttk.Button(row, text="✓ 1 h item", command=lambda: self.on_item("items_hour", 3600)).pack(side="left", padx=4)
+    ttk.Button(row, text="✓ 1 min item", command=lambda: self.on_item("items_min", 60)).pack(side="left")
+    self.mini = m
+    self.update_mini(self.gold_now())
+
+
+def _update_mini(self, gold_now):
+    if not (getattr(self, "mini", None) and self.mini.winfo_exists()):
+        return
+    self.m_gold.config(text=f"Gold: {fmt_gold(gold_now)}" + ("  (est.)" if self.data.get("live_gold", True) else ""))
+    self.m_next.config(text=self.g_title.cget("text").replace("➜ ", "→ "))
+
+
+App.open_mini = _open_mini
+App.update_mini = _update_mini
+
+
+def main():
+    root = tk.Tk()
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    app = App(root)
+    app.tick()
+    if "--selftest" in sys.argv:
+        root.after(1500, root.destroy)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
