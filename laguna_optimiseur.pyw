@@ -99,10 +99,10 @@ CATALOG_COMPANIONS = [   # (nom, qualité) ; les compagnons n'ont pas de classe
     ("Moko", "N"), ("Thalia", "N"), ("Rogneda", "N"),
     ("Heidi", "UR"), ("Velarisse", "UR"), ("Refrane", "SSR"), ("Sylmarin", "SSR"),   # infos d'autres joueurs
 ]
-CATALOG_BUILDINGS = [   # (nom, classe) des bâtiments pas encore dans les données d'exemple
-    ("Mermaid Pub", "Mavericks"), ("Casino", "Muses"), ("Black Market", "Keepers"),
-    ("Wrestling Show", "Brawlers"), ("Museum", "Analysts"),
-    ("Glass Garden", "Mavericks"), ("Cabaret", "Muses"), ("Healing Springs", "Keepers"),
+CATALOG_BUILDINGS = [   # (nom, classe, revenu par employé ; 0 = inconnu) des bâtiments absents des données d'exemple
+    ("Mermaid Pub", "Mavericks", 25), ("Casino", "Muses", 30), ("Black Market", "Keepers", 35),
+    ("Wrestling Show", "Brawlers", 40), ("Museum", "Analysts", 50),
+    ("Glass Garden", "Mavericks", 0), ("Cabaret", "Muses", 0), ("Healing Springs", "Keepers", 0),
 ]
 
 # Compagnons dont le lien (Bond) réduit le prix d'embauche d'une classe ; un seul par classe connu à ce jour
@@ -152,12 +152,15 @@ def merge_catalog(d):
                 have_b.add(new.lower())
         if "building:" + old in seen:
             seen.add("building:" + new)
-    for name, faction in CATALOG_BUILDINGS:
+    for name, faction, per_emp in CATALOG_BUILDINGS:
         key = "building:" + name
         if name.lower() not in have_b and key not in seen:
-            b = _b(name, 0, 0, 1000, 0.0, 100, 200, 0, 0, 0, 0, 0, [])   # valeurs à recopier du jeu au déblocage
+            b = _b(name, per_emp, 0, 1000, 0.0, 100, 200, 0, 0, 0, 0, 0, [])   # valeurs à recopier du jeu au déblocage
             b.update(faction=faction, locked=True)
             d["buildings"].append(b)
+        for b in d["buildings"]:   # revenu par employé appris depuis : complète les fiches verrouillées encore vides
+            if b["name"] == name and b.get("locked") and not b["per_emp"]:
+                b["per_emp"] = per_emp
         seen.add(key)
     for name, rarity, faction in CATALOG_HEROES:
         key = "hero:" + name
