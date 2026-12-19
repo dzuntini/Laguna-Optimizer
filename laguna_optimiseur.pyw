@@ -102,8 +102,7 @@ CATALOG_COMPANIONS = [   # (nom, qualité) ; les compagnons n'ont pas de classe
 CATALOG_BUILDINGS = [   # (nom, classe) des bâtiments pas encore dans les données d'exemple
     ("Mermaid Pub", "Mavericks"), ("Casino", "Muses"), ("Black Market", "Keepers"),
     ("Wrestling Show", "Brawlers"), ("Museum", "Analysts"),
-    ("Glass Garden", "Analysts"),   # pas confirmé : Analysts ou Keepers
-    ("Cabaret", "Muses"), ("Hot Springs", "Mavericks"),   # pas confirmés
+    ("Glass Garden", "Mavericks"), ("Cabaret", "Muses"), ("Healing Springs", "Keepers"),
 ]
 
 # Compagnons dont le lien (Bond) réduit le prix d'embauche d'une classe ; un seul par classe connu à ce jour
@@ -143,6 +142,16 @@ def merge_catalog(d):
     have_h = {h["name"].lower() for h in heroes}
     have_c = {c["name"].lower() for c in comps}
     have_b = {b["name"].lower() for b in d.setdefault("buildings", [])}
+    # anciennes versions du catalogue : nom ou classe faux, corrigés tant que la fiche n'a pas été remplie
+    for old, old_f, new, new_f in (("Glass Garden", "Analysts", "Glass Garden", "Mavericks"),
+                                   ("Hot Springs", "Mavericks", "Healing Springs", "Keepers")):
+        for b in d["buildings"]:
+            if (b["name"], b["faction"]) == (old, old_f) and b.get("locked") and not b["price"] \
+                    and (new == old or new.lower() not in have_b):
+                b.update(name=new, faction=new_f)
+                have_b.add(new.lower())
+        if "building:" + old in seen:
+            seen.add("building:" + new)
     for name, faction in CATALOG_BUILDINGS:
         key = "building:" + name
         if name.lower() not in have_b and key not in seen:
