@@ -146,7 +146,7 @@ def merge_catalog(d):
     for old, old_f, new, new_f in (("Glass Garden", "Analysts", "Glass Garden", "Mavericks"),
                                    ("Hot Springs", "Mavericks", "Healing Springs", "Keepers")):
         for b in d["buildings"]:
-            if (b["name"], b["faction"]) == (old, old_f) and b.get("locked") and not b["price"] \
+            if (b["name"], b.get("faction")) == (old, old_f) and b.get("locked") and not b["price"] \
                     and (new == old or new.lower() not in have_b):
                 b.update(name=new, faction=new_f)
                 have_b.add(new.lower())
