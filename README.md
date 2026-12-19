@@ -20,7 +20,7 @@ The program is a single readable Python file, [`laguna_optimiseur.pyw`](laguna_o
 
 ## Guide
 
-The full guide (first setup, everyday use, tips, troubleshooting) is in [README.txt](README.txt).
+The full guide (first setup, everyday use, tips, troubleshooting) is in [Instructions.txt](Instructions.txt).
 
 ## Update to a new version
 
