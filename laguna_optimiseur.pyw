@@ -8,12 +8,19 @@ Formule du jeu (vérifiée sur 9 bâtiments) :
 import copy
 import json
 import math
+import os
+import shutil
+import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
+import urllib.request
 from pathlib import Path
 from tkinter import ttk, messagebox
 
+VERSION = "1.0"   # à augmenter à chaque Release GitHub (tag « v1.1 », etc.)
+REPO = "dzuntini/Laguna-Optimizer"
 DATA_FILE = Path(__file__).with_name("laguna_donnees.json")
 LOG_FILE = Path(__file__).with_name("laguna_journal_prix.jsonl")  # une ligne JSON par prix validé (prévu vs réel)
 
@@ -673,6 +680,45 @@ def save_data(data):
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(DATA_FILE)
 
+# ----------------------------------------------------------------------------- mise à jour (Releases GitHub)
+PROGRAM_FILE = Path(__file__).resolve()
+
+def version_tuple(text):
+    """« v1.10 » -> (1, 10) ; texte illisible -> ()."""
+    try:
+        return tuple(int(x) for x in str(text).strip().lstrip("vV").split("."))
+    except ValueError:
+        return ()
+
+def _http_get(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": "Laguna-Optimizer/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def latest_release():
+    """(tag, notes) de la dernière Release publiée si elle est plus récente que VERSION, sinon None.
+    Hors ligne ou GitHub indisponible : None, sans message."""
+    try:
+        rel = json.loads(_http_get(f"https://api.github.com/repos/{REPO}/releases/latest", 8))
+    except Exception:
+        return None
+    tag = rel.get("tag_name", "")
+    if rel.get("draft") or rel.get("prerelease") or not version_tuple(tag) > version_tuple(VERSION):
+        return None
+    return tag, (rel.get("body") or "").strip()
+
+def install_release(tag):
+    """Télécharge le programme de la Release, le vérifie, garde l'ancien en .bak et le remplace.
+    Lève une exception (fichier actuel intact) si quelque chose ne va pas."""
+    src = _http_get(f"https://raw.githubusercontent.com/{REPO}/{tag}/{PROGRAM_FILE.name}", 30)
+    compile(src, PROGRAM_FILE.name, "exec")   # fichier invalide : refusé
+    if b"VERSION = " not in src or not src.rstrip().endswith(b"main()"):   # coupé en route (peut rester du Python valide)
+        raise ValueError("incomplete or unexpected file")
+    tmp = PROGRAM_FILE.with_name(PROGRAM_FILE.name + ".new")
+    tmp.write_bytes(src)
+    shutil.copy2(PROGRAM_FILE, PROGRAM_FILE.with_name(PROGRAM_FILE.name + ".bak"))
+    os.replace(tmp, PROGRAM_FILE)
+
 # ----------------------------------------------------------------------------- fenêtre d'édition
 FIELDS = [
     ("Building", None),
@@ -1327,7 +1373,7 @@ class App:
         self.fix_vars = {}
         self.fix_entries = {}
         self.spend_budget = None
-        root.title("Laguna Rosa — Purchase optimizer")
+        root.title(f"Laguna Rosa — Purchase optimizer v{VERSION}")
         root.geometry("1100x760")
         root.minsize(950, 650)
         style = ttk.Style()
@@ -2166,6 +2212,37 @@ class App:
             self.refresh_live(update_list=(self._ticks % 10 == 0))
         self.root.after(1000, self.tick)
 
+    # ---------- mise à jour : vérifiée en arrière-plan au démarrage (Tkinter seulement dans le fil principal)
+    def check_updates(self):
+        self._update = []
+        threading.Thread(target=lambda: self._update.append(latest_release()), daemon=True).start()
+        self.root.after(500, self._poll_update, 40)
+
+    def _poll_update(self, tries):
+        if not self._update:
+            if tries > 0:
+                self.root.after(500, self._poll_update, tries - 1)
+            return
+        found = self._update[0]
+        if not found:
+            return
+        tag, notes = found
+        if len(notes) > 800:
+            notes = notes[:800] + " …"
+        if not messagebox.askyesno("Update available", f"Version {tag.lstrip('vV')} is available (you have {VERSION})."
+                                   + (f"\n\n{notes}" if notes else "") + "\n\nUpdate now? Your data is kept.",
+                                   parent=self.root):
+            return
+        try:
+            self.materialize_gold()
+            save_data(self.data)
+            install_release(tag)
+        except Exception as e:
+            messagebox.showerror("Update", f"The update failed, nothing was changed.\n\n{e}", parent=self.root)
+            return
+        subprocess.Popen([sys.executable, str(PROGRAM_FILE)], cwd=str(PROGRAM_FILE.parent))
+        self.root.destroy()
+
     def refresh_live(self, update_list=True):
         d = self.data
         gold_now = self.gold_now()
@@ -2379,6 +2456,8 @@ def main():
     app.tick()
     if "--selftest" in sys.argv:
         root.after(1500, root.destroy)
+    else:
+        app.check_updates()
     root.mainloop()
 
 

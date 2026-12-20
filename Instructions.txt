@@ -258,3 +258,8 @@ Can I share my data?
 - Wrong values after a mistake: use "Undo last action".
 - To start over from the example values, close the program and delete
   (or rename) "laguna_donnees.json".
+- Updates: at startup the program checks GitHub for a new version and
+  asks before installing it (your data is kept). Without internet it
+  simply skips the check. If a new version misbehaves, close the
+  program and rename "laguna_optimiseur.pyw.bak" (the previous version)
+  to "laguna_optimiseur.pyw".

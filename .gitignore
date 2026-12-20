@@ -4,3 +4,6 @@ laguna_journal_prix*
 *.json
 *.jsonl
 __pycache__/
+# Left by the in-app updater
+*.bak
+*.new

@@ -24,4 +24,6 @@ The full guide (first setup, everyday use, tips, troubleshooting) is in [Instruc
 
 ## Update to a new version
 
-Download the zip again and replace the old files with the new ones. Keep your `laguna_donnees.json`: it holds all your data.
+The program checks for a new version at startup and offers to install it: answer Yes and it updates itself and restarts. Your `laguna_donnees.json` (all your data) is kept. The previous version is saved as `laguna_optimiseur.pyw.bak`.
+
+To update by hand, download the zip again and replace the old files with the new ones, keeping your `laguna_donnees.json`.
