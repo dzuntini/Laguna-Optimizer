@@ -206,6 +206,16 @@ def parse_gold(text):
         t += suf
     return parse_amount(t)
 
+def typed_precision(text):
+    """Demi-unité du dernier chiffre tapé (« 1.23T » -> 0.005T) : l'incertitude due à l'arrondi du prix affiché."""
+    t = str(text).strip().upper().replace(" ", "").replace(" ", "").replace(",", ".")
+    if t and t[-1] in SUFFIX:
+        unit, t = SUFFIX[t[-1]], t[:-1]
+    else:
+        unit = SUFFIX.get(DEFAULT_SUFFIX[0], 1.0)
+    dec = len(t.split(".")[1]) if "." in t else 0
+    return 0.5 * 10 ** -dec * unit
+
 def parse_or(text, default):
     try:
         return parse_amount(text)
@@ -308,6 +318,10 @@ def upgrade_gain(b):
 # contre 1,1 % pour l'ancien modèle en puissance par bâtiment).
 TAIL_SPAN = 100      # employés pris en compte pour prolonger la hausse au-delà du dernier relevé
 MIN_SEG = 5          # relevés trop rapprochés ignorés (le prix affiché est arrondi)
+# Au-delà du dernier palier (~2040 employés), la hausse par employé baisse régulièrement selon une loi de puissance
+# A × employés^-a (vérifié jusqu'à 6009 employés, contrats au-delà du max compris) : utilisée là où il n'y a pas de relevé.
+CURVE_FROM = 2045
+CURVE_MIN_SEGS = 10  # relevés nécessaires pour ajuster la courbe
 _PRICE_MODEL = [None]   # cumul des log-hausses par employé, recalculé à chaque modification des données
 
 def _rounding(p):
@@ -328,13 +342,28 @@ def price_segments(data):
                 segs.append((e1, e2, math.log(p2 / p1) / (e2 - e1), w))
     return segs
 
+def fit_curve(segs):
+    """(A, a) de la hausse par employé A × e^-a au-delà de CURVE_FROM (régression log-log), ou None si trop peu de relevés."""
+    if CURVE_FROM is None:
+        return None
+    pts = [(math.log((e1 + e2) / 2), math.log(g)) for e1, e2, g, w in segs if e1 >= CURVE_FROM and e2 - e1 <= 120 and g > 0]
+    if len(pts) < CURVE_MIN_SEGS:
+        return None
+    mx, my = sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts)
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    if sxx <= 0:
+        return None
+    a = -sum((x - mx) * (y - my) for x, y in pts) / sxx
+    return math.exp(my + a * mx), a
+
 def build_price_model(data):
     """Hausse par employé = médiane pondérée (relevés proches et précis favorisés) des relevés qui couvrent ce nombre d'employés ;
-    sans relevé : celle du nombre d'employés couvert le plus proche."""
+    sans relevé : la courbe au-delà de CURVE_FROM, sinon celle du nombre d'employés couvert le plus proche."""
     segs = price_segments(data)
     if not segs:
         return None
-    top = max([int(b["max_emp"]) for b in data["buildings"]] + [s[1] for s in segs]) + 20
+    curve = fit_curve(segs)
+    top = max([int(max(b["max_emp"], b["employees"])) for b in data["buildings"]] + [s[1] for s in segs]) + 1000
     bins = [[] for _ in range(top)]
     for e1, e2, g, w in segs:
         for e in range(e1, min(e2, top)):
@@ -355,7 +384,9 @@ def build_price_model(data):
     tail = sorted(rate[e] for e in known if e > hi - TAIL_SPAN)
     tail_rate = tail[len(tail) // 2]   # au-delà du dernier relevé : hausse médiane des derniers employés connus
     for e in range(top):
-        if rate[e] is None and e > hi:
+        if rate[e] is None and curve and e >= CURVE_FROM:
+            rate[e] = curve[0] * e ** -curve[1]
+        elif rate[e] is None and e > hi:
             rate[e] = tail_rate
         elif rate[e] is None:
             j = bisect.bisect_left(known, e)
@@ -1982,10 +2013,11 @@ class App:
 
     def on_fix_price(self, indices):
         """Valide le prix « Hire » affiché dans le jeu pour ces bâtiments (ajouté à l'historique)."""
-        values = {}
+        values, tols = {}, {}
         for i in indices:
             try:
                 values[i] = parse_gold(self.fix_vars[i].get())
+                tols[i] = typed_precision(self.fix_vars[i].get())
             except (ValueError, KeyError):
                 if i in self.fix_entries:
                     self.fix_entries[i].configure(foreground="red")
@@ -2005,6 +2037,8 @@ class App:
             b = self.data["buildings"][i]
             hist = b.get("history", [])
             last = hist[-1] if hist else None
+            # prix prévu compatible avec le prix affiché (arrondi) : il est plus précis, on le garde
+            keep = b.get("price_estimated") and b["price"] > 0 and abs(b["price"] - price) <= tols[i] * 1.0001
             if b.get("price_estimated") and b["price"] > 0:
                 model = _PRICE_MODEL[0] is not None
                 log.append({
@@ -2017,10 +2051,12 @@ class App:
                     "dernier_releve": {"employes": last[0], "prix": round(last[1])} if last else None,
                     "achats_depuis_dernier_releve": round((b["employees"] - last[0]) / 10, 1) if last else None,
                     "groupe": len(values) > 1,
+                    "prevu_garde": bool(keep),
                 })
-            b["price"] = price
+            if not keep:
+                b["price"] = price
             b["price_estimated"] = False
-            b.setdefault("history", []).append([b["employees"], price])
+            b.setdefault("history", []).append([b["employees"], price])   # l'historique garde le prix vu en jeu
             self.pending.remove(i)
             self.fix_vars.pop(i, None)
         log_validation(log)
