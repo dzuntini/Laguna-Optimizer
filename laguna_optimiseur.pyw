@@ -30,7 +30,7 @@ FACTION_OF = {"Hotel": "Mavericks", "Rental Store": "Keepers", "Administration H
 
 DEFAULT_DATA = dict(
     gold=4.81e9, gold_time=0, live_gold=True, materials=43, spies=76090.0, items_min=0, items_hour=0, default_growth=8.0, default_suffix="B",
-    cca=10290.0, fish_bonus=70.0, fishing_bonus=0.0, fish_income=37800.0, factions={"Muses": 4.55, "Keepers": 21.3, "Brawlers": 1.5, "Analysts": 49.7, "Mavericks": 20.0},
+    cca=10290.0, fish_bonus=70.0, fish_income=37800.0, factions={"Muses": 4.55, "Keepers": 21.3, "Brawlers": 1.5, "Analysts": 49.7, "Mavericks": 20.0},
     buildings=[
         _b("Hotel", 6, 1400, 5000, 53.04e9, 800, 1200, 120, 495, 70, 19, 502, [[1390, 51.1e9], [1400, 53.04e9]]),
         _b("Rental Store", 1, 1050, 4000, 211.44e6, 600, 800, 50, 255, 70, 18.8, 537, [[1040, 202.85e6], [1050, 211.44e6]]),
@@ -598,6 +598,12 @@ def apply_globals(data):
         for k in ("ability_target", "e1_target", "e2_target"):
             if h.get(k) == OLD_ANY:
                 h[k] = ANY
+    if "fishing_f" not in data:   # migration : Fishing Boost = un % par classe (Income Bonus) + un montant global /s (Basic Income)
+        data["fishing_f"] = {f: data.get("fishing_bonus", 0.0) for f in FACTIONS}
+        data["fishing_flat"] = max([b.get("fishing_flat", 0.0) for b in data["buildings"]] + [0.0])
+        data.pop("fishing_bonus", None)
+    for f in FACTIONS:
+        data["fishing_f"].setdefault(f, 0.0)
     if data.get("default_suffix") == "aucune":
         data["default_suffix"] = NO_SUFFIX
     if any(not locked(c) for c in data.get("companions", [])):   # compagnons saisis : Companions de chaque faction = somme exacte
@@ -607,8 +613,8 @@ def apply_globals(data):
     _PRICE_MODEL[0] = build_price_model(data)
 
 def _apply_globals(data):
-    """Recopie dans chaque bâtiment les bonus communs : Crewmate Commerce Ability, Fish Farm, Fishing Boost
-    et l'Alliance Boost de sa faction. Crewmates = somme des bonus des héros affectés au bâtiment."""
+    """Recopie dans chaque bâtiment les bonus communs : Crewmate Commerce Ability, Fish Farm, Fishing Boost (/s)
+    et l'Alliance Boost et le Fishing Boost (%) de sa faction. Crewmates = somme des bonus des héros affectés au bâtiment."""
     for b in data["buildings"]:
         if b.get("faction") not in FACTIONS:
             b["faction"] = FACTION_OF.get(b["name"], "Keepers")
@@ -616,7 +622,8 @@ def _apply_globals(data):
         b["companions"] = data["companions_f"][b["faction"]]
         b["cca"] = data["cca"]
         b["fish"] = data["fish_bonus"]
-        b["fishing"] = data["fishing_bonus"]
+        b["fishing"] = data["fishing_f"][b["faction"]]
+        b["fishing_flat"] = data["fishing_flat"]
         b["slots"] = default_slots(b)   # dépend du nombre d'employés
         if data.get("heroes"):
             b["crew"] = sum(hero_bonus(h, b) for h in data["heroes"] if h.get("building") == b["name"] and not locked(h))
@@ -645,7 +652,7 @@ FIELDS = [
     ("Income Bonus (%)", None),
     ("trophy", "Trophy Boost"),
     ("Basic Income (/s)", None),
-    ("trophy_flat", "Trophy Boost (/s)"), ("fishing_flat", "Fishing Boost (/s)"),
+    ("trophy_flat", "Trophy Boost (/s)"),
 ]
 
 class EditDialog(tk.Toplevel):
@@ -757,7 +764,8 @@ class EditDialog(tk.Toplevel):
         nb["locked"] = self.locked.get()
         nb["cca"] = self.app.data["cca"]
         nb["fish"] = self.app.data["fish_bonus"]
-        nb["fishing"] = self.app.data["fishing_bonus"]
+        nb["fishing"] = self.app.data["fishing_f"][nb["faction"]]
+        nb["fishing_flat"] = self.app.data["fishing_flat"]
         return nb
 
     def _preview(self):
@@ -777,7 +785,7 @@ class EditDialog(tk.Toplevel):
             return
         compare = (f"Compare with the game: Crewmates +{fmt_num(nb['crew'], 0)} %, Alliance Boost +{fmt_num(nb['alliance'], 2)} %, "
                    f"Companions +{fmt_num(nb['companions'], 1)} %, Upgrades +{fmt_num(nb['level'] - 100, 0)} %, "
-                   f"Fish Farm +{fmt_num(nb['fish'], 0)} %, Basic Income {fmt_gold(base_income(nb))}/s.")
+                   f"Fish Farm +{fmt_num(nb['fish'], 0)} %, Fishing +{fmt_num(nb['fishing'], 1)} %, Basic Income {fmt_gold(base_income(nb))}/s.")
         if abs(ecart) <= 0.1:   # le revenu affiché (« 8.59M ») est lui-même arrondi à ~0,06 %
             self.check.config(text=f"Difference: {fmt_num(ecart, 2)} % — OK", foreground="#006100")
         else:
@@ -1108,7 +1116,7 @@ class ContractsDialog(tk.Toplevel):
         new, added = {}, 0
         for i, (v, before, maxi, lab) in self.vars.items():
             e = int(v.get().strip())
-            if not before <= e <= maxi:
+            if e < before:   # pas de plafond : en jeu, les contrats dépassent le nombre max d'employés
                 raise ValueError
             if e != before:
                 new[i] = e
@@ -1120,13 +1128,14 @@ class ContractsDialog(tk.Toplevel):
         for v, before, maxi, lab in self.vars.values():
             try:
                 d = int(v.get().strip()) - before
-                lab.config(text=f"+{d}" if d > 0 else "", foreground="#006100" if 0 < d and before + d <= maxi else "red")
+                over = f" (over max {maxi})" if d > 0 and before + d > maxi else ""
+                lab.config(text=f"+{d}{over}" if d > 0 else "", foreground="#006100" if d > 0 else "red")
             except ValueError:
                 lab.config(text="?", foreground="red")
         try:
             new, added, count = self._read()
         except ValueError:
-            self.status.config(text="Invalid value (employees between current and max, whole numbers).", foreground="red")
+            self.status.config(text="Invalid value (employees: whole numbers, not below the current count).", foreground="red")
             return
         if count is None:
             self.status.config(text=f"Employees added: {added}", foreground="")
@@ -1445,15 +1454,18 @@ class App:
             ent.bind("<FocusOut>", lambda e, k=key: self._commit_glob(k))
             self.glob_vars[key] = (v, ent)
         for col, (key, label) in enumerate([("cca", "Crewmate Commerce Ability (/s)"), ("fish_bonus", "Fish Farm (%)"),
-                                            ("fishing_bonus", "Fishing Boost (%)")]):
+                                            ("fishing_flat", "Fishing Boost (/s)")]):
             ttk.Label(glob, text=label).grid(row=0, column=col, sticky="w", padx=6)
-            entry(key, 1, col, 12 if key == "cca" else 8)
+            entry(key, 1, col, 8 if key == "fish_bonus" else 12)
         ttk.Separator(glob, orient="vertical").grid(row=0, column=3, rowspan=3, sticky="ns", padx=10)
         for c, fa in enumerate(FACTIONS):
             ttk.Label(glob, text=fa, style="Head.TLabel").grid(row=0, column=5 + c, sticky="w", padx=6)
         ttk.Label(glob, text="Alliance (%)").grid(row=1, column=4, sticky="w", padx=6)
         for c, fa in enumerate(FACTIONS):   # Companions : onglet Companions (somme des compagnons)
             entry(fa, 1, 5 + c)
+        ttk.Label(glob, text="Fishing (%)").grid(row=2, column=4, sticky="w", padx=6)
+        for c, fa in enumerate(FACTIONS):   # Fishing Boost par classe (« +50% Income for Muses-class Employees »)
+            entry("fishing:" + fa, 2, 5 + c)
         cols = ("name", "faction", "emp", "price", "growth", "income", "gain", "payback", "upg")
         heads = ("Building", "Faction", "Employees", "Price ×10", "Increase/purchase", "Income (/s)", "Hire gain (/s)",
                  "Payback", "Upgrade (/s per material)")
@@ -1834,6 +1846,8 @@ class App:
             self.materialize_gold()
             if key in FACTIONS:
                 self.data["factions"][key] = val
+            elif key.startswith("fishing:"):
+                self.data["fishing_f"][key[8:]] = val
             else:
                 self.data[key] = val
             self.save_refresh()
@@ -1841,6 +1855,8 @@ class App:
     def _glob_get(self, key):
         if key in FACTIONS:
             return self.data["factions"][key]
+        if key.startswith("fishing:"):
+            return self.data["fishing_f"][key[8:]]
         return self.data[key]
 
     def save_refresh(self):
