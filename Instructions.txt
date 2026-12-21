@@ -137,7 +137,8 @@ Buying employees, one purchase at a time
 
 Buying with all your gold at once ("Spend all" mode)
   1. Tick "'Spend all' mode: use all my current gold at once".
-  2. The program lists how many x10 purchases to make in each building.
+  2. The program lists how many x10 purchases to make in each building,
+     and the employee count to stop at ("stop at 3049").
   3. Buy them in the game, then click "I bought everything".
   4. A window asks for the employee count shown in game for each
      building. If you ran out of gold early, or clicked once too often,

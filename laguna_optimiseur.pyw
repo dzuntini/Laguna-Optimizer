@@ -492,8 +492,8 @@ TALENT_STEP = 5.0
 TALENT_MAX = 300
 
 def talent_cost(level):
-    """Points pour passer du niveau `level` au suivant (relevés du jeu : 2->2, 4->3, 9->5, 15->8, 21->10, 29->12)."""
-    return level // 2 + 1 if level <= 15 else level // 4 + 5
+    """Points pour passer du niveau `level` au suivant (relevés du jeu : 2->2, 4->3, 9->5, 15->8, 20->9, 21->10, 29->12)."""
+    return level // 2 + 1 if level <= 15 else (level - 1) // 4 + 5
 
 def talent_gain(h, b):
     """Or/s gagné par un niveau de Commerce Ability, le héros restant dans ce bâtiment."""
@@ -2614,8 +2614,8 @@ class App:
                     per[i] = (n + 1, c + price)
                 total = sum(c for _, c in per.values())
                 gain = sum(n * hire_gain(d["buildings"][i]) for i, (n, _) in per.items())
-                lines = [f"   • {d['buildings'][i]['name']}: {n} purchase(s) = {n * 10} employees  —  {fmt_gold(c)}"
-                         for i, (n, c) in per.items()]
+                lines = [f"   • {d['buildings'][i]['name']}: {n} purchase(s) = {n * 10} employees → stop at "
+                         f"{d['buildings'][i]['employees'] + n * 10}  —  {fmt_gold(c)}" for i, (n, c) in per.items()]
                 self.g_title.config(text=f"➜ Spend all: {len(steps)} purchases for {fmt_gold(total)}", foreground="#006100")
                 self.g_detail.config(text="\n".join(lines) + f"\nGain: +{fmt_int(gain)}/s   •   Gold used: "
                                      f"{fmt_gold(self.spend_budget)}   •   Left: {fmt_gold(left)}")
