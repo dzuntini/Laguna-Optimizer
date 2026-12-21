@@ -74,9 +74,10 @@ Step 1 - Top bar (always visible)
 
 Step 2 - "Buildings" tab, "Shared bonuses" box
   These bonuses are the same for many buildings, so you enter them once:
-  - Crewmate Commerce Ability (/s), Fish Farm (%), Fishing Boost (%).
-  - Alliance Boost (%) for each class (Muses, Keepers, Brawlers,
-    Analysts, Mavericks).
+  - Crewmate Commerce Ability (/s), Fish Farm (%), Fishing Boost (/s).
+  - Alliance Boost (%) and Fishing (%) for each class (Muses, Keepers,
+    Brawlers, Analysts, Mavericks). Fishing (%) is the fishing bonus
+    "+50% Income for Muses-class Employees", entered under Muses.
   Press Enter (or click elsewhere) to validate a box.
 
 Step 3 - "Buildings" tab, each building
@@ -85,8 +86,7 @@ Step 3 - "Buildings" tab, each building
   - the Hire x10 price,
   - current level bonus (%), next level bonus (%), upgrade cost
     (materials),
-  - Trophy Boost (% and /s) and Fishing Boost (/s) if the building has
-    them.
+  - Trophy Boost (% and /s) if the building has it.
   At the bottom, type the income the game shows for this building in
   "Income shown in game": the program compares it with its own result.
   "OK" means everything matches. If not, it lists each bonus so you can
@@ -130,7 +130,9 @@ Buying employees, one purchase at a time
   1. The "Next hire" box shows the best building to buy in.
   2. Buy x10 in the game, then click "I bought it (10 employees)".
   3. The program predicts the new Hire price. Check it in the game and
-     confirm it (or type the real price) in the small box that appears.
+     confirm it in the small box that appears. If it differs, type the
+     real price or fix it with the -10 ... -0.01 / +0.01 ... +10 buttons
+     around it (in the unit shown: +0.01 turns 4.39T into 4.40T).
      Every confirmed price makes future predictions more accurate.
 
 Buying with all your gold at once ("Spend all" mode)
@@ -145,12 +147,39 @@ Buying with all your gold at once ("Spend all" mode)
   "Recalculate with my current gold" refreshes the list after your gold
   has grown.
 
+Planning a goal ("Cost to reach")
+  Click "Cost to reach..." to see what it takes to bring one building to
+  a number of employees (for example its max, or the next hero slot).
+  1. Choose the building, then type the target or use a shortcut: +100,
+     +500, next hero slot, Max.
+  2. The window shows:
+     - the total cost and the Hire x10 price once there,
+     - the gain: the new employees, plus the value of a hero slot it
+       unlocks (with the hero to put there), and the payback time,
+     - the same gold spent following the advised plan instead, so you
+       can see if this goal is a good deal or just a wish,
+     - whether your gold covers it, or how long / how many 1 h items it
+       would take.
+  3. After buying in the game, click "I bought them": the employees and
+     your gold are updated, then check the new price as usual.
+  Below that:
+  - "With a budget of": how far a given amount goes in this building
+    (pre-filled with your gold + items).
+  - "Cheapest to max": the building that costs the least to reach its
+    max employees, with the 1 h items needed. "Show" opens it above.
+  - A table of all buildings: cost to the next hero slot, cost to the
+    max and payback. Click a header to sort, double-click a row to open
+    it above.
+
 Items and contracts
   - "I used one 1 h item" / "I used one 1 min item": removes one item
     from your stock and adds the gold it gave you.
   - "Contracts used": for contracts that hire workers in random
-    buildings. Enter how many you used and the new employee count of the
-    buildings that changed.
+    buildings. Enter how many Bronze (1 employee), Silver (3) and Gold
+    (5) contracts you used: the total expected is shown below. Then type
+    the new employee count of the buildings that changed. A contract
+    sends all its employees to the same building, and contracts can go
+    past a building's max employees, as in the game.
 
 Upgrading a building with materials
   1. The "Upgrade (materials)" box shows the best upgrade and what it
@@ -192,6 +221,7 @@ Top bar
 
 "What to do?" tab
   - Next hire: best purchase, or the "Spend all" list.
+  - Buttons: I bought it, items used, contracts used, Cost to reach.
   - Upgrade (materials): best upgrade, and how many materials are missing.
   - Upcoming purchases: the next purchases in order, with price, gain,
     payback time (days to earn the price back) and whether your current
