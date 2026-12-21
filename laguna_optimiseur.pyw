@@ -416,6 +416,47 @@ def project_price(b, price, emp_from, emp_to, default_pct):
         return price * math.exp(_cum_at(cum, int(emp_to)) - _cum_at(cum, int(emp_from)))
     return price * (1 + default_pct / 100) ** ((emp_to - emp_from) / 10)  # aucun relevé : hausse par défaut
 
+def _unit_price(b, price, e, default_pct):
+    """Prix d'un seul employé à e employés, d'après le prix « Hire ×10 » à ce niveau : le prix ×10 est la somme
+    de 10 prix unitaires (vérifié en jeu), donc un total ne dépend pas de la façon d'acheter (×10, ×1, partiel)."""
+    return price / sum(project_price(b, 1.0, e, e + k, default_pct) for k in range(10))
+
+def cost_profile(b, targets, default_pct):
+    """{cible: (coût total, prix « Hire ×10 » une fois arrivé)} pour amener b à chaque cible, en un seul passage."""
+    out, e, price, total = {}, int(b["employees"]), b["price"], 0.0
+    for t in sorted({int(t) for t in targets}):
+        while e < t:
+            total += _unit_price(b, price, e, default_pct)
+            price = project_price(b, price, e, e + 1, default_pct)
+            e += 1
+        out[t] = (total, price)
+    return out
+
+def cost_to_reach(b, target, default_pct):
+    return cost_profile(b, [target], default_pct)[int(target)]
+
+def purchase_steps(b, target, default_pct):
+    """Achats (coût, employés) pour atteindre target : des ×10, puis un dernier partiel si besoin."""
+    e = int(b["employees"])
+    ts = list(range(e + 10, int(target), 10)) + [int(target)]
+    prof, prev, steps = cost_profile(b, ts, default_pct), 0.0, []
+    for t0, t in zip([e] + ts, ts):
+        steps.append((prof[t][0] - prev, t - t0))
+        prev = prof[t][0]
+    return steps
+
+def reach_with_budget(b, budget, default_pct):
+    """(employés atteints, coût) en dépensant au plus budget dans b, sans dépasser son max."""
+    e, price, total = int(b["employees"]), b["price"], 0.0
+    while e < b["max_emp"]:
+        u = _unit_price(b, price, e, default_pct)
+        if total + u > budget:
+            break
+        total += u
+        price = project_price(b, price, e, e + 1, default_pct)
+        e += 1
+    return e, total
+
 def growth(b, default_pct):
     """Hausse du prochain achat (facteur) au nombre d'employés actuel, et si elle vient de relevés."""
     e = b["employees"]
@@ -598,11 +639,38 @@ def spend_all(data, budget, max_steps=5000):
         if best is None:
             break
         st = best[1]
+        b = data["buildings"][st["i"]]
         steps.append((st["i"], st["price"]))
         left -= st["price"]
         st["price"] = project_price(b, st["price"], st["emp"], st["emp"] + 10, data["default_growth"])
         st["emp"] += 10
     return steps, left
+
+def plan_gain(data, budget):
+    """Ce que rapporte le plan conseillé pour ce budget : (gain /s, achats, or dépensé)."""
+    steps, left = spend_all(data, budget)
+    return sum(hire_gain(data["buildings"][i]) for i, _ in steps), len(steps), budget - left
+
+def hero_slot_value(data, i, target):
+    """Places de héros débloquées en amenant le bâtiment i à target employés : (n° de la dernière place,
+    gain /s du meilleur placement des héros avec ces places, héros à y mettre), ou None si aucune place."""
+    d = copy.deepcopy(data)
+    b = d["buildings"][i]
+    old = default_slots(b)
+    b["employees"] = int(target)
+    new = default_slots(b)
+    if new <= old or not d.get("heroes"):
+        return None
+    def placed(slots):
+        b["slots"] = slots
+        dd = copy.deepcopy(d)
+        for h, name in zip(dd["heroes"], best_assignment(d)):
+            h["building"] = name or ""
+        _apply_globals(dd)
+        return total_income(dd), [h["name"] for h in dd["heroes"] if h["building"] == b["name"] and not locked(h)]
+    inc_old, names_old = placed(old)
+    inc_new, names_new = placed(new)
+    return new, inc_new - inc_old, [n for n in names_new if n not in names_old]
 
 # ----------------------------------------------------------------------------- persistance
 def load_data():
@@ -1236,6 +1304,263 @@ class ContractsDialog(tk.Toplevel):
         self.result = new
         self.destroy()
 
+# ----------------------------------------------------------------------------- coût pour atteindre un nombre d'employés
+class TargetDialog(tk.Toplevel):
+    """Bâtiment + nombre d'employés visé -> coût, gain (places de héros comprises), comparaison avec le plan conseillé,
+    achats appliqués d'un clic ; budget -> employés atteints ; tableau de tous les bâtiments (prochaine place, max)."""
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app, self._job = app, None
+        self.title("Cost to reach")
+        self.transient(app.root)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Building").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.name = tk.StringVar()
+        self.cb = ttk.Combobox(frm, textvariable=self.name, state="readonly", width=24)
+        self.cb.grid(row=0, column=1, sticky="w", pady=1)
+        self.cb.bind("<<ComboboxSelected>>", lambda e: self._building_changed())
+        ttk.Label(frm, text="Target employees").grid(row=1, column=0, sticky="w", padx=(0, 10))
+        self.target = tk.StringVar()
+        ent = ttk.Entry(frm, textvariable=self.target, width=10)
+        ent.grid(row=1, column=1, sticky="w", pady=1)
+        ent.focus_set()
+        self.quick = ttk.Frame(frm)
+        self.quick.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.out = ttk.Label(frm, text="", style="Mid.TLabel", justify="left", wraplength=620)
+        self.out.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.b_buy = ttk.Button(frm, text="✓ I bought them", style="Go.TButton", command=self._bought)
+        self.b_buy.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        ttk.Separator(frm).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 6))
+        bud = ttk.Frame(frm)
+        bud.grid(row=6, column=0, columnspan=2, sticky="w")
+        ttk.Label(bud, text="With a budget of").pack(side="left")
+        self.budget = tk.StringVar()
+        ttk.Entry(bud, textvariable=self.budget, width=12).pack(side="left", padx=6)
+        self.bud_out = ttk.Label(bud, text="")
+        self.bud_out.pack(side="left")
+
+        ttk.Separator(frm).grid(row=7, column=0, columnspan=2, sticky="ew", pady=(10, 6))
+        cheap = ttk.Frame(frm)
+        cheap.grid(row=8, column=0, columnspan=2, sticky="w")
+        self.cheap = ttk.Label(cheap, text="", justify="left", wraplength=540)
+        self.cheap.pack(side="left")
+        self.cheap_btn = ttk.Button(cheap, text="Show", command=lambda: self._select(self.best_max, "max"))
+        cols = ("name", "emp", "slot", "slot_cost", "max_cost", "payback")
+        heads = ("Building", "Employees", "Next hero slot", "Cost to slot", "Cost to max", "Payback to max")
+        self.tree = ttk.Treeview(frm, columns=cols, show="headings", height=8)
+        for c, h, w in zip(cols, heads, (150, 90, 110, 95, 95, 105)):
+            self.tree.heading(c, text=h, command=lambda c=c: app.sort_by(self.tree, c))
+            self.tree.column(c, width=w, anchor="w" if c == "name" else "e")
+        self.tree.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.tree.bind("<Double-1>", self._tree_pick)
+        ttk.Label(frm, text="Double-click a row to see it above (target = max).", foreground="#666").grid(
+            row=10, column=0, columnspan=2, sticky="w")
+        ttk.Button(frm, text="Close", command=self.destroy).grid(row=11, column=0, columnspan=2, pady=(10, 0))
+
+        self.target.trace_add("write", lambda *a: self._schedule())
+        self.budget.trace_add("write", lambda *a: self._schedule())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._refresh_all()
+
+    # données relues à chaque fois : la fenêtre reste juste après un achat ou une annulation (↶)
+    def _blds(self):
+        return [b for b in self.app.data["buildings"] if not locked(b) and b["price"] > 0]
+
+    def _building(self):
+        return next((b for b in self._blds() if b["name"] == self.name.get()), None)
+
+    def _refresh_all(self):
+        d = self.app.data
+        names = [b["name"] for b in self._blds()]
+        self.cb.config(values=names)
+        if self.name.get() not in names:
+            self.name.set(getattr(self.app, "target_building", None) if getattr(self.app, "target_building", None) in names
+                          else names[0] if names else "")
+        items = (d["items_min"] * 60 + d["items_hour"] * 3600) * total_income(d)
+        self.budget.set(fmt_gold(self.app.gold_now() + items).replace(" ", ""))
+        self._table()
+        self._building_changed()
+
+    def _table(self):
+        """Tous les bâtiments : coût jusqu'à la prochaine place de héros et jusqu'au max ; ligne du moins cher au max."""
+        d, g = self.app.data, self.app.data["default_growth"]
+        self.tree.delete(*self.tree.get_children())
+        best = None
+        for b in self._blds():
+            nxt = next_slot(b)
+            prof = cost_profile(b, [b["max_emp"]] + ([nxt[0]] if nxt else []), g)
+            slot_txt = f"{nxt[1]} at {nxt[0]}" + (" (> max)" if nxt[0] > b["max_emp"] else "") if nxt else "—"
+            if b["employees"] < b["max_emp"]:
+                cost = prof[b["max_emp"]][0]
+                gain = (b["max_emp"] - b["employees"]) * hire_gain(b) / 10
+                max_txt, pay = fmt_gold(cost), f"{fmt_num(cost / gain / 86400)} d" if gain > 0 else "—"
+                if best is None or cost < best[0]:
+                    best = (cost, b)
+            else:
+                max_txt, pay = "MAX", "—"
+            self.tree.insert("", "end", iid=b["name"], values=(
+                b["name"], f"{b['employees']}/{b['max_emp']}", slot_txt, fmt_gold(prof[nxt[0]][0]) if nxt else "—", max_txt, pay))
+        self.app.apply_sort(self.tree)
+        self.best_max = best[1] if best else None
+        if not best:
+            self.cheap.config(text="Cheapest to max: every building is already at its max.", foreground="")
+            self.cheap_btn.pack_forget()
+            return
+        total, b = best
+        missing, v_hour = total - self.app.gold_now(), total_income(d) * 3600
+        if missing <= 0:
+            fund = "affordable now"
+        elif v_hour > 0:
+            fund = f"≈ {math.ceil(missing / v_hour)} 1 h item(s) after your gold (you have {d['items_hour']})"
+        else:
+            fund = f"missing {fmt_gold(missing)}"
+        self.cheap.config(text=f"Cheapest to max: {b['name']} ({b['employees']} → {b['max_emp']}) — {fmt_gold(total)}, {fund}",
+                          foreground="#006100" if missing <= 0 else "")
+        self.cheap_btn.pack(side="left", padx=(8, 0))
+
+    def _tree_pick(self, event):
+        row = self.tree.identify_row(event.y)
+        b = next((b for b in self._blds() if b["name"] == row), None)
+        if b:
+            self._select(b, "max")
+
+    def _select(self, b, what):
+        if b is None:
+            return
+        self.name.set(b["name"])
+        self._building_changed()
+        if what == "max":
+            self.target.set(str(b["max_emp"]))
+
+    def _building_changed(self):
+        """Raccourcis du bâtiment choisi : +100, +500, prochaine place de héros, max."""
+        b = self._building()
+        for w in self.quick.winfo_children():
+            w.destroy()
+        if b is None:
+            self.out.config(text="No unlocked building with a known price.", foreground="")
+            self.b_buy.state(["disabled"])
+            return
+        self.app.target_building = b["name"]
+        e = b["employees"]
+        opts = [("+100", e + 100), ("+500", e + 500)]
+        nxt = next_slot(b)
+        if nxt:
+            opts.append((f"Hero slot {nxt[1]} ({nxt[0]})", nxt[0]))
+        if b["max_emp"] > e:
+            opts.append((f"Max ({b['max_emp']})", b["max_emp"]))
+        for text, val in opts:
+            ttk.Button(self.quick, text=text, command=lambda v=val: self.target.set(str(v))).pack(side="left", padx=(0, 4))
+        self.target.set(str(next((v for _, v in opts if v > e), e + 100)))
+        self._update()
+
+    def _schedule(self):
+        """Calcul relancé un instant après la dernière touche (le plan conseillé et les héros prennent un peu de temps)."""
+        if self._job:
+            self.after_cancel(self._job)
+        self._job = self.after(250, self._update)
+
+    def _update(self):
+        self._job = None
+        self._update_budget()
+        b = self._building()
+        self.b_buy.state(["disabled"])
+        self.steps = None
+        if b is None:
+            return
+        try:
+            target = int(round(parse_amount(self.target.get())))
+        except ValueError:
+            self.out.config(text="Enter a number of employees.", foreground="red")
+            return
+        d, e = self.app.data, b["employees"]
+        if target <= e:
+            self.out.config(text=f"{b['name']} already has {e} employees.", foreground="")
+            return
+        i = d["buildings"].index(b)
+        total, final = cost_to_reach(b, target, d["default_growth"])
+        n = target - e
+        gain = n * hire_gain(b) / 10
+        lines = [f"{b['name']}: {e} → {target} employees  ({math.ceil(n / 10)} purchases of ×10"
+                 + (f", the last one of {n % 10}" if n % 10 else "") + ")",
+                 f"Total cost: {fmt_gold(total)}   •   Hire ×10 price once there: {fmt_gold(final)}"]
+        slot = hero_slot_value(d, i, target)
+        if slot and slot[1] > 0:
+            who = f" ({', '.join(slot[2])} here)" if slot[2] else ""
+            lines.append(f"Gain: +{fmt_int(gain)}/s employees + {fmt_int(slot[1])}/s hero slot {slot[0]}{who} "
+                         f"= +{fmt_int(gain + slot[1])}/s")
+            gain += slot[1]
+        elif slot:
+            lines.append(f"Gain: +{fmt_int(gain)}/s   (hero slot {slot[0]} unlocked, but no hero would earn more there)")
+        else:
+            lines.append(f"Gain: +{fmt_int(gain)}/s")
+        lines[-1] += f"   •   Paid back in {fmt_num(total / gain / 86400) if gain > 0 else '—'} days"
+        p_gain, p_n, p_spent = plan_gain(d, total)
+        if p_gain > 0:
+            diff = (gain / p_gain - 1) * 100
+            verdict = ("about the same as" if abs(diff) < 5 else f"{fmt_num(abs(diff), 0)} % {'better' if diff > 0 else 'worse'} than")
+            lines.append(f"Advised plan with the same gold: +{fmt_int(p_gain)}/s ({p_n} purchases) → this target is {verdict} the plan.")
+        gold = self.app.gold_now()
+        tot = total_income(d)
+        if gold >= total:
+            lines.append(f"✓ Affordable now: {fmt_gold(gold - total)} gold left.")
+            color = "#006100"
+        else:
+            missing = total - gold
+            items_val = d["items_min"] * tot * 60 + d["items_hour"] * tot * 3600
+            txt = f"Missing {fmt_gold(missing)}: about {fmt_duration(missing / tot) if tot > 0 else '—'} of income"
+            if items_val >= missing and tot > 0:
+                txt += f", or ≈ {math.ceil(missing / (tot * 3600))} 1 h item(s)"
+            lines.append(txt + ".")
+            color = "#b35c00"
+        if target > b["max_emp"]:
+            lines.append(f"⚠ Max is {b['max_emp']} employees: upgrade the building first.")
+        else:
+            self.steps = (i, target)
+            self.b_buy.state(["!disabled"])
+        if len(b.get("history", [])) < 2:
+            lines.append("Few prices recorded for this building: the estimate may be rough.")
+        self.out.config(text="\n".join(lines), foreground=color)
+
+    def _update_budget(self):
+        b = self._building()
+        if b is None:
+            self.bud_out.config(text="")
+            return
+        try:
+            budget = parse_gold(self.budget.get())
+        except ValueError:
+            self.bud_out.config(text="(not a valid amount)", foreground="red")
+            return
+        e, cost = reach_with_budget(b, budget, self.app.data["default_growth"])
+        if e <= b["employees"]:
+            self.bud_out.config(text=f"→ not even one employee at {b['name']}.", foreground="")
+            return
+        self.bud_out.config(text=f"→ {b['name']} up to {e} employees (+{e - b['employees']}) for {fmt_gold(cost)}"
+                                 + ("  — max reached" if e >= b["max_emp"] else ""), foreground="")
+
+    def _bought(self):
+        """Achats faits en jeu jusqu'à la cible : appliqués comme les autres (or, employés, prix à vérifier)."""
+        if not self.steps:
+            return
+        i, target = self.steps
+        b = self.app.data["buildings"][i]
+        d = self.app.data
+        steps = purchase_steps(b, target, d["default_growth"])
+        total = sum(c for c, _ in steps)
+        gold = self.app.gold_now()
+        msg = f"{b['name']}: {b['employees']} → {target} employees for {fmt_gold(total)}."
+        if total > gold:
+            msg += (f"\n\nThat is more than your gold in the app ({fmt_gold(gold)}): it will drop to 0. "
+                    "Correct “Current gold” at the top afterwards.")
+        if not messagebox.askyesno("Purchases made", msg + "\n\nApply?", parent=self):
+            return
+        self.app.apply_purchases([(i, c, n) for c, n in steps])
+        self._refresh_all()
+
 # ----------------------------------------------------------------------------- points de talent (Commerce Ability)
 class TalentDialog(tk.Toplevel):
     """Niveaux de Commerce Ability des héros + points disponibles -> où mettre les points."""
@@ -1490,6 +1815,7 @@ class App:
         self.b_min = ttk.Button(btns, text="✓ I used one 1 min item", command=lambda: self.on_item("items_min", 60))
         self.b_min.pack(side="left", padx=6)
         ttk.Button(btns, text="📜 Contracts used", command=self.on_contracts).pack(side="left", padx=6)
+        ttk.Button(btns, text="🎯 Cost to reach…", command=lambda: TargetDialog(self)).pack(side="left", padx=6)
         self.fix = ttk.Frame(card)
         self.fix_built = None
 
