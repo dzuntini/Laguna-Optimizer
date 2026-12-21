@@ -1216,9 +1216,11 @@ class UpgradeDialog(tk.Toplevel):
         self.result = (nxt, cost, emp)
         self.destroy()
 
-# ----------------------------------------------------------------------------- contrats (employé ajouté dans un bâtiment au hasard)
+# ----------------------------------------------------------------------------- contrats (employés ajoutés dans un bâtiment au hasard)
+CONTRACTS = [("Bronze", 1), ("Silver", 3), ("Gold", 5)]   # employés par contrat, tous dans le même bâtiment tiré au hasard
+
 class ContractsDialog(tk.Toplevel):
-    """Nombre de contrats utilisés + nouveaux employés de chaque bâtiment ; le total ajouté doit correspondre."""
+    """Contrats utilisés par type + nouveaux employés de chaque bâtiment ; le total ajouté doit correspondre."""
     def __init__(self, app):
         super().__init__(app.root)
         self.app, self.result = app, None
@@ -1227,17 +1229,26 @@ class ContractsDialog(tk.Toplevel):
         self.resizable(False, False)
         frm = ttk.Frame(self, padding=12)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="Contracts used").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        self.count = tk.StringVar()
-        ent = ttk.Entry(frm, textvariable=self.count, width=8)
-        ent.grid(row=0, column=1, sticky="w")
-        ent.focus_set()
-        self.count.trace_add("write", lambda *a: self._update())
+        ttk.Label(frm, text="Contracts used", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
+        top = ttk.Frame(frm)
+        top.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.counts = []
+        for c, (name, n) in enumerate(CONTRACTS):
+            ttk.Label(top, text=f"{name} (×{n})").grid(row=0, column=c, sticky="w", padx=(0, 14))
+            v = tk.StringVar()
+            ent = ttk.Entry(top, textvariable=v, width=8)
+            ent.grid(row=1, column=c, sticky="w", padx=(0, 14))
+            if c == 0:
+                ent.focus_set()
+            v.trace_add("write", lambda *a: self._update())
+            self.counts.append((v, n))
+        self.expected = ttk.Label(frm, text="", foreground="#666")
+        self.expected.grid(row=2, column=0, columnspan=3, sticky="w", pady=(2, 0))
         ttk.Label(frm, text="Then enter the employee count shown in game for the buildings that changed:",
-                  font=("Segoe UI", 10, "bold")).grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 6))
+                  font=("Segoe UI", 10, "bold")).grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 6))
         self.vars = {}
         open_b = [(i, b) for i, b in enumerate(app.data["buildings"]) if not locked(b)]
-        for r, (i, b) in enumerate(open_b, start=2):
+        for r, (i, b) in enumerate(open_b, start=4):
             ttk.Label(frm, text=b["name"]).grid(row=r, column=0, sticky="w", padx=(0, 10))
             v = tk.StringVar(value=str(b["employees"]))
             ttk.Entry(frm, textvariable=v, width=8).grid(row=r, column=1, sticky="w", pady=1)
@@ -1245,7 +1256,7 @@ class ContractsDialog(tk.Toplevel):
             lab.grid(row=r, column=2, sticky="w", padx=(8, 0))
             v.trace_add("write", lambda *a: self._update())
             self.vars[i] = (v, b["employees"], b["max_emp"], lab)
-        row = len(self.vars) + 2
+        row = len(self.vars) + 4
         self.status = ttk.Label(frm, text="", font=("Segoe UI", 10, "bold"))
         self.status.grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
         btns = ttk.Frame(frm); btns.grid(row=row + 1, column=0, columnspan=3, pady=(8, 0))
@@ -1257,7 +1268,7 @@ class ContractsDialog(tk.Toplevel):
         self.bind("<Escape>", lambda e: self.destroy())
 
     def _read(self):
-        """(nouveaux employés par bâtiment modifié, total ajouté, nombre de contrats ou None) ; ValueError si invalide."""
+        """(nouveaux employés par bâtiment modifié, total ajouté, employés attendus des contrats ou None) ; ValueError si invalide."""
         new, added = {}, 0
         for i, (v, before, maxi, lab) in self.vars.items():
             e = int(v.get().strip())
@@ -1266,8 +1277,13 @@ class ContractsDialog(tk.Toplevel):
             if e != before:
                 new[i] = e
                 added += e - before
-        c = self.count.get().strip()
-        return new, added, (int(c) if c else None)
+        typed = [(v.get().strip(), n) for v, n in self.counts]
+        if not any(t for t, _ in typed):
+            return new, added, None
+        counts = [(int(t) if t else 0, n) for t, n in typed]
+        if any(c < 0 for c, _ in counts):
+            raise ValueError
+        return new, added, sum(c * n for c, n in counts)
 
     def _update(self):
         for v, before, maxi, lab in self.vars.values():
@@ -1280,8 +1296,10 @@ class ContractsDialog(tk.Toplevel):
         try:
             new, added, count = self._read()
         except ValueError:
-            self.status.config(text="Invalid value (employees: whole numbers, not below the current count).", foreground="red")
+            self.status.config(text="Invalid value (whole numbers; employees not below the current count).", foreground="red")
+            self.expected.config(text="")
             return
+        self.expected.config(text=f"Total: {count} employees" if count is not None else "Total: —")
         if count is None:
             self.status.config(text=f"Employees added: {added}", foreground="")
         elif added == count:
@@ -1299,7 +1317,7 @@ class ContractsDialog(tk.Toplevel):
             self.destroy()
             return
         if count is not None and added != count and not messagebox.askyesno(
-                "Contracts", f"You added {added} employees but used {count} contracts. Save anyway?", parent=self):
+                "Contracts", f"You added {added} employees but your contracts give {count}. Save anyway?", parent=self):
             return
         self.result = new
         self.destroy()
