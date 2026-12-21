@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from tkinter import ttk, messagebox
 
-VERSION = "1.0"   # à augmenter à chaque Release GitHub (tag « v1.1 », etc.)
+VERSION = "1.1"   # à augmenter à chaque Release GitHub (tag « v1.1 », etc.)
 REPO = "dzuntini/Laguna-Optimizer"
 DATA_FILE = Path(__file__).with_name("laguna_donnees.json")
 LOG_FILE = Path(__file__).with_name("laguna_journal_prix.jsonl")  # une ligne JSON par prix validé (prévu vs réel)
@@ -222,6 +222,8 @@ def typed_precision(text):
         unit = SUFFIX.get(DEFAULT_SUFFIX[0], 1.0)
     dec = len(t.split(".")[1]) if "." in t else 0
     return 0.5 * 10 ** -dec * unit
+
+NUDGE_STEPS = [0.01, 0.1, 1, 10]   # boutons de correction des prix à vérifier, dans l'unité affichée
 
 def parse_or(text, default):
     try:
@@ -2684,21 +2686,42 @@ class App:
             return
         ttk.Label(self.fix, text="Check the new Hire prices in game (predicted below; correct if needed, "
                                  "then confirm) — optional, makes the price increase more accurate:",
-                  foreground="#666").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+                  foreground="#666").grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 4))
         for r, i in enumerate(self.pending, 1):
             b = d["buildings"][i]
             if i not in self.fix_vars:
                 self.fix_vars[i] = tk.StringVar(value=fmt_gold(b["price"]).replace(" ", ""))
             ttk.Label(self.fix, text=f"{b['name']}:").grid(row=r, column=0, sticky="w")
+            for col, steps in ((1, NUDGE_STEPS[::-1]), (3, NUDGE_STEPS)):   # -10 … -0.01 | prix | +0.01 … +10
+                box = ttk.Frame(self.fix)
+                box.grid(row=r, column=col, sticky="w")
+                for s in steps:
+                    s = -s if col == 1 else s
+                    ttk.Button(box, text=f"{s:+g}", width=5, command=lambda i=i, s=s: self.nudge_price(i, s)).pack(side="left")
             ent = ttk.Entry(self.fix, textvariable=self.fix_vars[i], width=12)
-            ent.grid(row=r, column=1, sticky="w", padx=6, pady=1)
+            ent.grid(row=r, column=2, sticky="w", padx=6, pady=1)
             ent.bind("<Return>", lambda e, i=i: self.on_fix_price([i]))
             self.fix_entries[i] = ent
-            ttk.Button(self.fix, text="Confirm", command=lambda i=i: self.on_fix_price([i])).grid(row=r, column=2, sticky="w")
+            ttk.Button(self.fix, text="Confirm", command=lambda i=i: self.on_fix_price([i])).grid(row=r, column=4, sticky="w", padx=(6, 0))
         if len(self.pending) > 1:
             ttk.Button(self.fix, text="✓ Confirm all", command=lambda: self.on_fix_price(list(self.pending))).grid(
-                row=len(self.pending) + 1, column=1, columnspan=2, sticky="w", padx=6, pady=(4, 0))
+                row=len(self.pending) + 1, column=2, columnspan=3, sticky="w", padx=6, pady=(4, 0))
         self.fix.pack(anchor="w", pady=(10, 0))
+
+    def nudge_price(self, i, step):
+        """Corrige le prix à vérifier de step dans l'unité affichée (« 4.39T » + 0.01 -> « 4.40T »)."""
+        v = self.fix_vars.get(i)
+        if v is None:
+            return
+        t = v.get().strip().replace(" ", "").replace(",", ".")
+        suf = t[-1].upper() if t and t[-1].upper() in SUFFIX else ""
+        try:
+            val = float(t[:-1] if suf else t) + step
+        except ValueError:
+            return
+        v.set(f"{max(val, 0.01):.2f}{suf}")
+        if i in self.fix_entries:
+            self.fix_entries[i].configure(foreground="")
 
     def refresh_static(self):
         d = self.data
