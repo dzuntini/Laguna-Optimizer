@@ -17,7 +17,7 @@ import time
 import tkinter as tk
 import urllib.request
 from pathlib import Path
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 VERSION = "1.1"   # à augmenter à chaque Release GitHub (tag « v1.1 », etc.)
 REPO = "dzuntini/Laguna-Optimizer"
@@ -36,6 +36,7 @@ FACTION_OF = {"Hotel": "Mavericks", "Rental Store": "Keepers", "Administration H
               "Alchemy Lab": "Analysts"}
 
 DEFAULT_DATA = dict(
+    book_costs={},   # coûts en Commerce Books relevés en jeu : {"niveau": livres}, prioritaires sur la formule
     gold=4.81e9, gold_time=0, live_gold=True, materials=43, spies=76090.0, items_min=0, items_hour=0, default_growth=8.0, default_suffix="B",
     cca=10290.0, fish_bonus=70.0, fish_income=37800.0, factions={"Muses": 4.55, "Keepers": 21.3, "Brawlers": 1.5, "Analysts": 49.7, "Mavericks": 20.0},
     buildings=[
@@ -491,9 +492,17 @@ def hero_gain(h, b):
 TALENT_STEP = 5.0
 TALENT_MAX = 300
 
-def talent_cost(level):
-    """Points pour passer du niveau `level` au suivant (relevés du jeu : 2->2, 4->3, 9->5, 15->8, 20->9, 21->10, 29->12)."""
-    return level // 2 + 1 if level <= 15 else (level - 1) // 4 + 5
+def talent_cost(level, known=None):
+    """Points pour passer du niveau `level` au suivant.
+    Relevés du jeu : 2->2, 4->3, 9->5, 15->8, 20->9, 21->10, 24->11, 26->11, 28->12, 29->12, 31->13, 32->14, 251->102.
+    Trois morceaux ajustés sur ces relevés (entre 33 et 250 : estimation).
+    known : coûts relevés par le joueur (data["book_costs"]), prioritaires sur la formule."""
+    forced = (known or {}).get(str(level))
+    if forced:
+        return forced
+    if level <= 15:
+        return level // 2 + 1
+    return 7 * (level + 8) // 20 if level <= 32 else (2 * level + 8) // 5
 
 def talent_gain(h, b):
     """Or/s gagné par un niveau de Commerce Ability, le héros restant dans ce bâtiment."""
@@ -510,7 +519,7 @@ def talent_plan(data, points, levels):
     while True:
         best = None
         for i, lv in cur.items():
-            c = talent_cost(lv)
+            c = talent_cost(lv, data.get("book_costs"))
             if gains[i] <= 0 or lv >= TALENT_MAX or spent + c > points:
                 continue
             r = gains[i] / c
@@ -1582,6 +1591,80 @@ class TargetDialog(tk.Toplevel):
         self._refresh_all()
 
 # ----------------------------------------------------------------------------- points de talent (Commerce Ability)
+class BookCostsDialog(tk.Toplevel):
+    """Tableau des coûts en Commerce Books de tous les niveaux, modifiable. result : coûts relevés {"niveau": livres}, ou None."""
+    ROWS = 25
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.result = None
+        self.known = dict(parent.app.data.get("book_costs", {}))
+        self.title("Commerce Books — cost of each level")
+        self.transient(parent)
+        self.resizable(False, False)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        cols = -(-TALENT_MAX // self.ROWS)
+        ttk.Label(frm, text="Books needed to go from each level to the next one (e.g. 29 = cost of 29 → 30). Blue = your costs, black = calculated. "
+                            "Empty a box to go back to the calculated cost. Enter or ↓ = next level, ↑ = previous level.",
+                  foreground="#666", wraplength=900, justify="left").grid(row=0, column=0, columnspan=2 * cols, sticky="w", pady=(0, 8))
+        self.cells = []
+        for lv in range(TALENT_MAX):
+            c, r = divmod(lv, self.ROWS)
+            ttk.Label(frm, text=str(lv), foreground="#666").grid(row=r + 1, column=2 * c, sticky="e", padx=(10, 3))
+            v = tk.StringVar(value=str(talent_cost(lv, self.known)))
+            ent = tk.Entry(frm, textvariable=v, width=5, justify="right", relief="solid", bd=1)
+            ent.grid(row=r + 1, column=2 * c + 1)
+            ent.bind("<FocusIn>", lambda e: e.widget.select_range(0, "end"))
+            ent.bind("<Return>", lambda e, lv=lv: self._go(lv + 1))
+            ent.bind("<Down>", lambda e, lv=lv: self._go(lv + 1))
+            ent.bind("<Up>", lambda e, lv=lv: self._go(lv - 1))
+            v.trace_add("write", lambda *a, lv=lv: self._paint(lv))
+            self.cells.append((v, ent))
+            self._paint(lv)
+        btns = ttk.Frame(frm); btns.grid(row=self.ROWS + 1, column=0, columnspan=2 * cols, pady=(10, 0))
+        ttk.Button(btns, text="Save costs", style="Go.TButton", command=self._save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.grab_set()
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._go(0)
+
+    def _go(self, lv):
+        if 0 <= lv < TALENT_MAX:
+            self.cells[lv][1].focus_set()
+        return "break"
+
+    def _value(self, lv):
+        """Coût relevé pour ce niveau, ou None si c'est le coût calculé ; ValueError si la case est invalide."""
+        t = self.cells[lv][0].get().strip()
+        if not t:
+            return None
+        if not t.isdecimal() or int(t) < 1:
+            raise ValueError
+        n = int(t)
+        return n if n != talent_cost(lv) or self.known.get(str(lv)) == n else None   # un relevé égal au calcul reste un relevé
+
+    def _paint(self, lv):
+        try:
+            forced, bad = self._value(lv) is not None, False
+        except ValueError:
+            forced, bad = False, True
+        self.cells[lv][1].config(fg="#0b57d0" if forced else "black", bg="#ffc7ce" if bad else "white")
+
+    def _save(self):
+        out = {}
+        for lv in range(TALENT_MAX):
+            try:
+                n = self._value(lv)
+            except ValueError:
+                self._go(lv)
+                messagebox.showerror("Book cost", f"Level {lv}: enter a whole number above 0.", parent=self)
+                return
+            if n is not None:
+                out[str(lv)] = n
+        self.result = out
+        self.destroy()
+
 class TalentDialog(tk.Toplevel):
     """Niveaux de Commerce Ability des héros + points disponibles -> où mettre les points."""
     def __init__(self, app):
@@ -1600,7 +1683,8 @@ class TalentDialog(tk.Toplevel):
         e.pack(side="left", padx=8)
         e.focus_set()
         ttk.Label(frm, text="Each level adds +5 % to the hero's Commerce Ability. Enter each hero's ability level "
-                            "(e.g. “Head for Business IV 19/300” → 19). Gains are for the hero's current building.",
+                            "(e.g. “Head for Business IV 19/300” → 19). Gains are for the hero's current building. "
+                            "Wrong cost? Click ✎ and type the one shown in the game: it is kept for every hero at that level (in blue).",
                   foreground="#666", wraplength=900).grid(row=1, column=0, columnspan=10, sticky="w", pady=(6, 8))
         heads = ("Hero", "Plan", "Rarity", "Lv.", "Building", "Ability", "Ability lv.", "Next cost (books)", "Gain / level", "Gain / book")
         for c, h in enumerate(heads):
@@ -1633,8 +1717,12 @@ class TalentDialog(tk.Toplevel):
             box = tk.Frame(frm, bg=self.bg)
             box.grid(row=r, column=6, sticky="nsew")
             ttk.Entry(box, textvariable=v, width=6).pack(side="left", padx=6, pady=1)
-            cost = cell(r, 7, anchor="e")
-            cells += [cell(r, 8, f"+{fmt_int(g)}/s" if g else "—", "e"), box, cost, plan_l]
+            cbox = tk.Frame(frm, bg=self.bg)
+            cbox.grid(row=r, column=7, sticky="nsew")
+            ttk.Button(cbox, text="✎", width=3, command=lambda i=i: self._force_cost(i)).pack(side="right", padx=(0, 6))
+            cost = tk.Label(cbox, anchor="e", font=font, bg=self.bg, padx=6)
+            cost.pack(side="right")
+            cells += [cell(r, 8, f"+{fmt_int(g)}/s" if g else "—", "e"), box, cbox, cost, plan_l]
             per = cell(r, 9, anchor="e")
             cells.append(per)
             v.trace_add("write", lambda *a: self._update())
@@ -1646,6 +1734,7 @@ class TalentDialog(tk.Toplevel):
         self.b_apply = ttk.Button(btns, text="✓ I spent the books as advised", style="Go.TButton", command=self._apply)
         self.b_apply.pack(side="left", padx=4)
         ttk.Button(btns, text="Save levels and close", command=self._save).pack(side="left", padx=4)
+        ttk.Button(btns, text="✎ All book costs…", command=self._all_costs).pack(side="left", padx=4)
         ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
         self.points.trace_add("write", lambda *a: self._update())
         self._update()
@@ -1676,11 +1765,13 @@ class TalentDialog(tk.Toplevel):
         add, spent, gain = talent_plan(self.app.data, pts, levels)
         for i, (v, cost, per, plan_l, g, cells) in self.rows.items():
             if i in levels:
-                c = talent_cost(levels[i])
-                cost.config(text=str(c) if levels[i] < TALENT_MAX else "MAX")
+                known = self.app.data.get("book_costs", {})
+                c = talent_cost(levels[i], known)
+                forced = levels[i] < TALENT_MAX and str(levels[i]) in known
+                cost.config(text=str(c) if levels[i] < TALENT_MAX else "MAX", fg="#0b57d0" if forced else "black")
                 per.config(text=f"{fmt_int(g / c)}/s" if g and levels[i] < TALENT_MAX else "—")
             else:
-                cost.config(text="?")
+                cost.config(text="?", fg="black")
                 per.config(text="enter level" if g else "—")
             n = add.get(i, 0)
             plan_l.config(text=f"+{n} lv → {levels[i] + n}" if n else "")
@@ -1694,6 +1785,46 @@ class TalentDialog(tk.Toplevel):
         self.summary.config(text=txt, foreground="#006100" if add else "")
         self.b_apply.state(["!disabled"] if add else ["disabled"])
         self.plan = (levels, add, pts - spent)
+
+    def _all_costs(self):
+        dlg = BookCostsDialog(self)
+        self.wait_window(dlg)
+        self.grab_set()
+        if dlg.result is None or dlg.result == self.app.data.get("book_costs", {}):
+            return
+        self.app.snapshot()
+        self.app.data["book_costs"] = dlg.result
+        save_data(self.app.data)
+        self._update()
+
+    def _force_cost(self, i):
+        """Coût vu en jeu pour le niveau de ce héros : enregistré tout de suite, valable pour tous les héros à ce niveau."""
+        try:
+            lv = int(self.rows[i][0].get().strip())
+        except ValueError:
+            lv = -1
+        if not 0 <= lv < TALENT_MAX:
+            messagebox.showinfo("Book cost", f"Enter the hero's ability level first (0 to {TALENT_MAX - 1}).", parent=self)
+            return
+        known = self.app.data.get("book_costs", {})
+        t = simpledialog.askstring("Book cost", f"Books needed in the game for level {lv} → {lv + 1}:\n"
+                                   f"(leave empty to use the calculated cost: {talent_cost(lv)})",
+                                   initialvalue=str(talent_cost(lv, known)), parent=self)
+        self.grab_set()   # la petite fenêtre a pris la main : on la reprend
+        if t is None:
+            return
+        t = t.strip()
+        if t and not (t.isdecimal() and int(t) > 0):
+            messagebox.showerror("Book cost", "Enter a whole number above 0.", parent=self)
+            return
+        self.app.snapshot()
+        known = self.app.data.setdefault("book_costs", {})
+        if t:
+            known[str(lv)] = int(t)
+        else:
+            known.pop(str(lv), None)
+        save_data(self.app.data)
+        self._update()
 
     def _save(self):
         if self.plan is None:

@@ -205,6 +205,12 @@ Commerce Books
   level). Green rows show who should get books and how many levels
   ("+2 lv -> 14"). After spending them in the game, click
   "I spent the books as advised".
+  If a cost is not the one shown in the game, click the pencil button
+  next to it and type the right one. It is saved at once and used for
+  every hero at that level (shown in blue). Leave the box empty to go
+  back to the calculated cost.
+  "All book costs..." shows the cost of all 300 levels in one table, to
+  correct several at once.
 
 Made a mistake?
   "Undo last action" (top bar) cancels the last change. You can undo
