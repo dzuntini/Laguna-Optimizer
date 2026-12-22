@@ -5,7 +5,10 @@ Formule du jeu (vérifiée sur 9 bâtiments) :
     Base   = employés x revenu/employé + Crewmate Commerce Ability + Trophy (/s) + Fishing (/s)
     Upgrades = bonus du niveau du bâtiment - 100 %
 """
+import bisect
 import copy
+import heapq
+import itertools
 import json
 import math
 import os
@@ -15,11 +18,13 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import urllib.request
+from collections import deque
 from pathlib import Path
 from tkinter import ttk, messagebox, simpledialog
 
-VERSION = "1.1"   # à augmenter à chaque Release GitHub (tag « v1.1 », etc.)
+VERSION = "1.2"   # à augmenter à chaque Release GitHub (tag « v1.2 », etc.)
 REPO = "dzuntini/Laguna-Optimizer"
 DATA_FILE = Path(__file__).with_name("laguna_donnees.json")
 LOG_FILE = Path(__file__).with_name("laguna_journal_prix.jsonl")  # une ligne JSON par prix validé (prévu vs réel)
@@ -242,6 +247,10 @@ def fmt_gold(x):
             return f"{sign}{x / val:.2f} {suf}"
     return f"{sign}{x:.0f}"
 
+def gold_text(x):
+    """Montant pour une case de saisie : « 4.39T », sans espace."""
+    return fmt_gold(x).replace(" ", "")
+
 def fmt_int(x):
     return f"{x:,.0f}".replace(",", " ")
 
@@ -332,7 +341,8 @@ MIN_SEG = 5          # relevés trop rapprochés ignorés (le prix affiché est 
 # A × employés^-a (vérifié jusqu'à 6009 employés, contrats au-delà du max compris) : utilisée là où il n'y a pas de relevé.
 CURVE_FROM = 2045
 CURVE_MIN_SEGS = 10  # relevés nécessaires pour ajuster la courbe
-_PRICE_MODEL = [None]   # cumul des log-hausses par employé, recalculé à chaque modification des données
+_PRICE_MODEL = [None]   # cumul des log-hausses par employé, tenu à jour par update_price_model
+_PRICE_KEY = [None]     # relevés et nombre d'employés utilisés pour ce modèle
 
 def _rounding(p):
     """Erreur relative du prix affiché par le jeu (2 décimales : « 1.52B » est moins précis que « 55.37B »)."""
@@ -366,14 +376,19 @@ def fit_curve(segs):
     a = -sum((x - mx) * (y - my) for x, y in pts) / sxx
     return math.exp(my + a * mx), a
 
-def build_price_model(data):
+def update_price_model(data):
+    """Refait le modèle de prix seulement si les relevés (ou les nombres d'employés) ont changé."""
+    key = (price_segments(data), max((int(max(b["max_emp"], b["employees"])) for b in data["buildings"]), default=0))
+    if key != _PRICE_KEY[0]:
+        _PRICE_KEY[0], _PRICE_MODEL[0] = key, build_price_model(*key)
+
+def build_price_model(segs, top_emp):
     """Hausse par employé = médiane pondérée (relevés proches et précis favorisés) des relevés qui couvrent ce nombre d'employés ;
     sans relevé : la courbe au-delà de CURVE_FROM, sinon celle du nombre d'employés couvert le plus proche."""
-    segs = price_segments(data)
     if not segs:
         return None
     curve = fit_curve(segs)
-    top = max([int(max(b["max_emp"], b["employees"])) for b in data["buildings"]] + [s[1] for s in segs]) + 1000
+    top = max([top_emp] + [s[1] for s in segs]) + 1000
     bins = [[] for _ in range(top)]
     for e1, e2, g, w in segs:
         for e in range(e1, min(e2, top)):
@@ -389,7 +404,6 @@ def build_price_model(data):
                     rate[e] = g
                     break
     known = [e for e in range(top) if rate[e] is not None]
-    import bisect
     hi = known[-1]
     tail = sorted(rate[e] for e in known if e > hi - TAIL_SPAN)
     tail_rate = tail[len(tail) // 2]   # au-delà du dernier relevé : hausse médiane des derniers employés connus
@@ -419,21 +433,27 @@ def project_price(b, price, emp_from, emp_to, default_pct):
         return price * math.exp(_cum_at(cum, int(emp_to)) - _cum_at(cum, int(emp_from)))
     return price * (1 + default_pct / 100) ** ((emp_to - emp_from) / 10)  # aucun relevé : hausse par défaut
 
-def _unit_price(b, price, e, default_pct):
-    """Prix d'un seul employé à e employés, d'après le prix « Hire ×10 » à ce niveau : le prix ×10 est la somme
-    de 10 prix unitaires (vérifié en jeu), donc un total ne dépend pas de la façon d'acheter (×10, ×1, partiel)."""
-    return price / sum(project_price(b, 1.0, e, e + k, default_pct) for k in range(10))
+def hire_curve(b, default_pct):
+    """Employé par employé, sans fin : (employés avant l'achat, prix de cet employé, prix « Hire ×10 » avant l'achat).
+    Le prix ×10 est la somme de 10 prix unitaires (vérifié en jeu), donc un total ne dépend pas de la façon
+    d'acheter (×10, ×1, partiel)."""
+    e0, price0 = int(b["employees"]), b["price"]
+    factor = lambda e: project_price(b, 1.0, e0, e, default_pct)
+    window = deque((factor(e0 + k) for k in range(10)), maxlen=10)   # hausses cumulées des 10 prochains employés
+    for e in itertools.count(e0):
+        price = price0 * window[0]
+        yield e, price * window[0] / sum(window), price
+        window.append(factor(e + 10))
 
 def cost_profile(b, targets, default_pct):
     """{cible: (coût total, prix « Hire ×10 » une fois arrivé)} pour amener b à chaque cible, en un seul passage."""
-    out, e, price, total = {}, int(b["employees"]), b["price"], 0.0
-    for t in sorted({int(t) for t in targets}):
-        while e < t:
-            total += _unit_price(b, price, e, default_pct)
-            price = project_price(b, price, e, e + 1, default_pct)
-            e += 1
-        out[t] = (total, price)
-    return out
+    out, total, todo = {}, 0.0, deque(sorted({int(t) for t in targets}))
+    for e, unit, price in hire_curve(b, default_pct):
+        while todo and todo[0] <= e:
+            out[todo.popleft()] = (total, price)
+        if not todo:
+            return out
+        total += unit
 
 def cost_to_reach(b, target, default_pct):
     return cost_profile(b, [target], default_pct)[int(target)]
@@ -450,15 +470,11 @@ def purchase_steps(b, target, default_pct):
 
 def reach_with_budget(b, budget, default_pct):
     """(employés atteints, coût) en dépensant au plus budget dans b, sans dépasser son max."""
-    e, price, total = int(b["employees"]), b["price"], 0.0
-    while e < b["max_emp"]:
-        u = _unit_price(b, price, e, default_pct)
-        if total + u > budget:
-            break
-        total += u
-        price = project_price(b, price, e, e + 1, default_pct)
-        e += 1
-    return e, total
+    total = 0.0
+    for e, unit, _ in hire_curve(b, default_pct):
+        if e >= b["max_emp"] or total + unit > budget:
+            return e, total
+        total += unit
 
 def growth(b, default_pct):
     """Hausse du prochain achat (facteur) au nombre d'employés actuel, et si elle vient de relevés."""
@@ -536,11 +552,7 @@ def talent_plan(data, points, levels):
 SLOT_STEPS = [(50, 2), (200, 3), (800, 4), (5000, 5)]   # 1 place au départ, puis 2e à 50 employés, 3e à 200, 4e à 800, 5e à 5000
 
 def default_slots(b):
-    n = 1
-    for emp, slots in SLOT_STEPS:
-        if b["employees"] >= emp:
-            n = slots
-    return n
+    return max((slots for emp, slots in SLOT_STEPS if b["employees"] >= emp), default=1)
 
 def next_slot(b):
     """(employés requis, n° de la place) de la prochaine place de héros, ou None."""
@@ -607,55 +619,41 @@ def best_assignment(data):
     res = _hungarian(cost)
     return [cols[j]["name"] if cols[j] is not None and -cost[i][j] > 0 else None for i, j in enumerate(res)]
 
+def best_hires(data, budget=math.inf):
+    """Embauches ×10 successives (indice, prix, rentabilité en jours) : à chaque fois la plus rentable qu'on peut
+    encore payer avec budget, en tenant compte de la hausse des prix."""
+    blds = data["buildings"]
+    heap = [(payback_days(b), i, b["price"], b["employees"]) for i, b in enumerate(blds) if can_hire(b)]
+    heapq.heapify(heap)
+    while heap:
+        payback, i, price, emp = heap[0]
+        if price > budget:   # l'or ne fait que baisser et le prix que monter : plus jamais payable
+            heapq.heappop(heap)
+            continue
+        yield i, price, payback
+        budget -= price
+        b, emp2 = blds[i], emp + 10
+        if emp2 + 10 <= b["max_emp"]:
+            price = project_price(b, price, emp, emp2, data["default_growth"])
+            heapq.heapreplace(heap, (payback_days(b, price), i, price, emp2))
+        else:
+            heapq.heappop(heap)
+
 def plan(data, steps=30):
-    """Suite des prochaines embauches, la plus rentable d'abord, en tenant compte de la hausse des prix."""
-    state = []
-    for i, b in enumerate(data["buildings"]):
-        state.append(dict(i=i, price=b["price"], emp=b["employees"]))
+    """Suite des prochaines embauches, la plus rentable d'abord."""
     out, cum = [], 0.0
-    for _ in range(steps):
-        best = None
-        for s in state:
-            b = data["buildings"][s["i"]]
-            if s["emp"] + 10 > b["max_emp"] or hire_gain(b) <= 0 or s["price"] <= 0:
-                continue
-            pb = payback_days(b, s["price"])
-            if best is None or pb < best[0]:
-                best = (pb, s)
-        if best is None:
-            break
-        pb, s = best
-        b = data["buildings"][s["i"]]
-        cum += s["price"]
-        out.append(dict(i=s["i"], name=b["name"], price=s["price"], gain=hire_gain(b), payback=pb, cum=cum))
-        s["price"] = project_price(b, s["price"], s["emp"], s["emp"] + 10, data["default_growth"])
-        s["emp"] += 10
+    for i, price, payback in itertools.islice(best_hires(data), steps):
+        b = data["buildings"][i]
+        cum += price
+        out.append(dict(i=i, name=b["name"], price=price, gain=hire_gain(b), payback=payback, cum=cum))
     return out
 
 def spend_all(data, budget, max_steps=5000):
-    """Dépense tout le budget : à chaque étape, l'embauche la plus rentable qu'on peut encore payer."""
-    state = []
-    for i, b in enumerate(data["buildings"]):
-        state.append(dict(i=i, price=b["price"], emp=b["employees"]))
-    steps, left = [], budget
-    for _ in range(max_steps):
-        best = None
-        for st in state:
-            b = data["buildings"][st["i"]]
-            if st["emp"] + 10 > b["max_emp"] or hire_gain(b) <= 0 or st["price"] <= 0 or st["price"] > left:
-                continue
-            pb = payback_days(b, st["price"])
-            if best is None or pb < best[0]:
-                best = (pb, st)
-        if best is None:
-            break
-        st = best[1]
-        b = data["buildings"][st["i"]]
-        steps.append((st["i"], st["price"]))
-        left -= st["price"]
-        st["price"] = project_price(b, st["price"], st["emp"], st["emp"] + 10, data["default_growth"])
-        st["emp"] += 10
-    return steps, left
+    """Dépense tout le budget : ([(indice, prix)...], or restant)."""
+    steps = [(i, price) for i, price, _ in itertools.islice(best_hires(data, budget), max_steps)]
+    for _, price in steps:
+        budget -= price
+    return steps, budget
 
 def plan_gain(data, budget):
     """Ce que rapporte le plan conseillé pour ce budget : (gain /s, achats, or dépensé)."""
@@ -727,7 +725,12 @@ def apply_globals(data):
         for f in FACTIONS:
             data["companions_f"][f] = float(sum(c["bonus"].get(f, 0.0) for c in data["companions"] if not locked(c)))
     _apply_globals(data)
-    _PRICE_MODEL[0] = build_price_model(data)
+    update_price_model(data)
+
+def shared_bonuses(data, faction):
+    """Bonus communs à tous les bâtiments, ou à ceux d'une classe."""
+    return dict(alliance=data["factions"][faction], companions=data["companions_f"][faction], cca=data["cca"],
+                fish=data["fish_bonus"], fishing=data["fishing_f"][faction], fishing_flat=data["fishing_flat"])
 
 def _apply_globals(data):
     """Recopie dans chaque bâtiment les bonus communs : Crewmate Commerce Ability, Fish Farm, Fishing Boost (/s)
@@ -735,12 +738,7 @@ def _apply_globals(data):
     for b in data["buildings"]:
         if b.get("faction") not in FACTIONS:
             b["faction"] = FACTION_OF.get(b["name"], "Keepers")
-        b["alliance"] = data["factions"][b["faction"]]
-        b["companions"] = data["companions_f"][b["faction"]]
-        b["cca"] = data["cca"]
-        b["fish"] = data["fish_bonus"]
-        b["fishing"] = data["fishing_f"][b["faction"]]
-        b["fishing_flat"] = data["fishing_flat"]
+        b.update(shared_bonuses(data, b["faction"]))
         b["slots"] = default_slots(b)   # dépend du nombre d'employés
         if data.get("heroes"):
             b["crew"] = sum(hero_bonus(h, b) for h in data["heroes"] if h.get("building") == b["name"] and not locked(h))
@@ -811,15 +809,36 @@ FIELDS = [
     ("trophy_flat", "Trophy Boost (/s)"),
 ]
 
-class EditDialog(tk.Toplevel):
-    def __init__(self, app, b, title, message=None):
-        super().__init__(app.root)
-        self.app, self.b, self.result = app, b, None
+class Dialog(tk.Toplevel):
+    """Base des fenêtres : cadre self.frm, boutons du bas, touches Entrée / Échap. result reste None si on annule."""
+    def __init__(self, parent, title):
+        super().__init__(parent)
+        self.result = None
         self.title(title)
-        self.transient(app.root)
+        self.transient(parent)
         self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
+        self.frm = ttk.Frame(self, padding=12)
+        self.frm.pack(fill="both", expand=True)
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def buttons(self, row, columns, text, command, style="TButton", pady=10):
+        """Bouton principal + Cancel. Renvoie leur cadre."""
+        box = ttk.Frame(self.frm)
+        box.grid(row=row, column=0, columnspan=columns, pady=(pady, 0))
+        ttk.Button(box, text=text, style=style, command=command).pack(side="left", padx=4)
+        ttk.Button(box, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        return box
+
+    def modal(self):
+        """Bloque la fenêtre principale ; Entrée valide."""
+        self.grab_set()
+        self.bind("<Return>", lambda e: self._ok())
+
+class EditDialog(Dialog):
+    def __init__(self, app, b, title, message=None):
+        super().__init__(app.root, title)
+        frm = self.frm
+        self.app, self.b = app, b
         row = 0
         if message:
             ttk.Label(frm, text=message, foreground="#b35c00", wraplength=420).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
@@ -859,16 +878,12 @@ class EditDialog(tk.Toplevel):
         e.grid(row=row, column=1, sticky="w"); e.bind("<KeyRelease>", lambda ev: self._preview()); row += 1
         self.check = ttk.Label(frm, text="", wraplength=420)
         self.check.grid(row=row, column=0, columnspan=2, sticky="w"); row += 1
-        btns = ttk.Frame(frm); btns.grid(row=row, column=0, columnspan=2, pady=(10, 0))
-        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.buttons(row, 2, "Save", self._ok)
         self.price_auto = False   # True quand le prix vient d'être calculé à partir des employés
         self.vars["employees"].trace_add("write", lambda *a: self._employees_changed())
         self.vars["price"].trace_add("write", lambda *a: self._price_typed())
         self._preview()
-        self.grab_set()
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.modal()
 
     def _employees_changed(self):
         """Nombre d'employés modifié : prix « Hire » recalculé avec la hausse par achat du bâtiment."""
@@ -883,7 +898,7 @@ class EditDialog(tk.Toplevel):
             return  # prix déjà saisi à la main : on n'y touche pas
         new_price = project_price(self.b, old_price, old_emp, emp, self.app.data["default_growth"])
         self._setting_price = True
-        self.vars["price"].set(fmt_gold(new_price).replace(" ", ""))
+        self.vars["price"].set(gold_text(new_price))
         self._setting_price = False
         self.price_auto = emp != old_emp
         self.price_note.config(text="↑ price predicted from the employee count (correct it if the game differs)"
@@ -899,7 +914,7 @@ class EditDialog(tk.Toplevel):
         if key in ("name", "faction"):
             return val
         if key == "price":
-            return fmt_gold(val).replace(" ", "")
+            return gold_text(val)
         return fmt_num(val, 2).rstrip("0").rstrip(".") if isinstance(val, float) else str(val)
 
     def _read(self):
@@ -915,13 +930,7 @@ class EditDialog(tk.Toplevel):
                 nb[key] = parse_amount(v.get())
         for k in ("employees", "max_emp"):
             nb[k] = int(round(nb[k]))
-        nb["alliance"] = self.app.data["factions"][nb["faction"]]
-        nb["companions"] = self.app.data["companions_f"][nb["faction"]]
-        nb["locked"] = self.locked.get()
-        nb["cca"] = self.app.data["cca"]
-        nb["fish"] = self.app.data["fish_bonus"]
-        nb["fishing"] = self.app.data["fishing_f"][nb["faction"]]
-        nb["fishing_flat"] = self.app.data["fishing_flat"]
+        nb.update(shared_bonuses(self.app.data, nb["faction"]), locked=self.locked.get())
         return nb
 
     def _preview(self):
@@ -967,21 +976,21 @@ class EditDialog(tk.Toplevel):
 RARITIES = ["UR", "SSR", "SR", "R", "N"]   # qualité des héros, de la meilleure à la plus basse
 NO_RARITY = "—"
 
+def rarity_rank(x):
+    """Rang de tri d'un héros ou compagnon : UR d'abord, qualité inconnue en dernier."""
+    return RARITIES.index(x["rarity"]) if x.get("rarity") in RARITIES else len(RARITIES)
+
 HERO_FIELDS = [("name", "Name"), ("rarity", "Rarity"), ("faction", "Faction"), ("level", "Level"),
                ("ability", "Commerce Ability: bonus (%)"), ("ability_target", "   … for"),
                ("e1", "Effect 1 (level 50): bonus (%)"), ("e1_target", "   … for"),
                ("e2", "Effect 2 (level 200): bonus (%)"), ("e2_target", "   … for"),
                ("building", "Current building")]
 
-class HeroDialog(tk.Toplevel):
+class HeroDialog(Dialog):
     def __init__(self, app, h, title):
-        super().__init__(app.root)
-        self.app, self.h, self.result = app, h, None
-        self.title(title)
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
+        super().__init__(app.root, title)
+        frm = self.frm
+        self.app, self.h = app, h
         names = [b["name"] for b in app.data["buildings"]]
         targets = [ANY] + FACTIONS + names
         self.vars = {}
@@ -1014,13 +1023,9 @@ class HeroDialog(tk.Toplevel):
                   foreground="#666", wraplength=380).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.preview = ttk.Label(frm, text="", font=("Segoe UI", 10, "bold"), wraplength=380)
         self.preview.grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        btns = ttk.Frame(frm); btns.grid(row=row + 2, column=0, columnspan=2, pady=(10, 0))
-        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.buttons(row + 2, 2, "Save", self._ok)
         self._preview()
-        self.grab_set()
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.modal()
 
     def _read(self):
         nh = copy.deepcopy(self.h)
@@ -1064,15 +1069,11 @@ class HeroDialog(tk.Toplevel):
 # ----------------------------------------------------------------------------- compagnons (bonus Companions par faction)
 COMP_ORDER = ["Keepers", "Analysts", "Brawlers", "Mavericks", "Muses"]   # ordre des icônes dans le jeu
 
-class CompanionDialog(tk.Toplevel):
+class CompanionDialog(Dialog):
     def __init__(self, app, c, title):
-        super().__init__(app.root)
-        self.c, self.result = c, None
-        self.title(title)
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
+        super().__init__(app.root, title)
+        frm = self.frm
+        self.c = c
         ttk.Label(frm, text="Name").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.name = tk.StringVar(value=c.get("name", ""))
         e = ttk.Entry(frm, textvariable=self.name, width=20)
@@ -1103,12 +1104,8 @@ class CompanionDialog(tk.Toplevel):
             row=10, column=0, columnspan=2, sticky="w")
         self.locked = tk.BooleanVar(value=locked(c))
         ttk.Checkbutton(frm, text=LOCK_TEXT, variable=self.locked).grid(row=11, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        btns = ttk.Frame(frm); btns.grid(row=12, column=0, columnspan=2, pady=(10, 0))
-        ttk.Button(btns, text="Save", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
-        self.grab_set()
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.buttons(12, 2, "Save", self._ok)
+        self.modal()
 
     def _ok(self):
         try:
@@ -1124,16 +1121,12 @@ class CompanionDialog(tk.Toplevel):
         self.destroy()
 
 # ----------------------------------------------------------------------------- achats réellement faits (mode « tout dépenser »)
-class BoughtDialog(tk.Toplevel):
+class BoughtDialog(Dialog):
     """Combien d'achats ont vraiment été faits pour chaque bâtiment (si l'or a manqué avant la fin)."""
     def __init__(self, app, steps):
-        super().__init__(app.root)
-        self.app, self.result = app, None
-        self.title("Purchases made")
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
+        super().__init__(app.root, "Purchases made")
+        frm = self.frm
+        self.app = app
         ttk.Label(frm, text="If you ran out of gold, enter the employee count shown in game:",
                   font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         planned = {}
@@ -1154,12 +1147,8 @@ class BoughtDialog(tk.Toplevel):
         ttk.Entry(frm, textvariable=self.gold, width=12).grid(row=row, column=1, columnspan=2, sticky="w", pady=(10, 0))
         self.err = ttk.Label(frm, text="", foreground="red")
         self.err.grid(row=row + 1, column=0, columnspan=3, sticky="w")
-        btns = ttk.Frame(frm); btns.grid(row=row + 2, column=0, columnspan=3, pady=(8, 0))
-        ttk.Button(btns, text="Confirm", style="Go.TButton", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
-        self.grab_set()
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.buttons(row + 2, 3, "Confirm", self._ok, "Go.TButton", pady=8)
+        self.modal()
 
     def _ok(self):
         counts = {}
@@ -1178,16 +1167,11 @@ class BoughtDialog(tk.Toplevel):
         self.destroy()
 
 # ----------------------------------------------------------------------------- amélioration : valeurs suivantes lues en jeu
-class UpgradeDialog(tk.Toplevel):
+class UpgradeDialog(Dialog):
     """Après une amélioration : bonus suivant, coût en matériaux et employés max affichés en jeu (pré-remplis)."""
     def __init__(self, app, b, lvl, nxt, cost, emp, src):
-        super().__init__(app.root)
-        self.result = None
-        self.title(f"Upgrade — {b['name']}")
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
+        super().__init__(app.root, f"Upgrade — {b['name']}")
+        frm = self.frm
         ttk.Label(frm, text=f"{b['name']} is now at {fmt_num(lvl, 0)} %. Enter what the game shows for the next upgrade:",
                   font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         self.vars = []
@@ -1208,13 +1192,9 @@ class UpgradeDialog(tk.Toplevel):
         ttk.Label(frm, text=note, foreground="#666").grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.err = ttk.Label(frm, text="", foreground="red")
         self.err.grid(row=5, column=0, columnspan=3, sticky="w")
-        btns = ttk.Frame(frm); btns.grid(row=6, column=0, columnspan=3, pady=(8, 0))
-        ttk.Button(btns, text="Confirm upgrade", style="Go.TButton", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.buttons(6, 3, "Confirm upgrade", self._ok, "Go.TButton", pady=8)
         self.lvl = lvl
-        self.grab_set()
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.modal()
 
     def _ok(self):
         try:
@@ -1230,16 +1210,12 @@ class UpgradeDialog(tk.Toplevel):
 # ----------------------------------------------------------------------------- contrats (employés ajoutés dans un bâtiment au hasard)
 CONTRACTS = [("Bronze", 1), ("Silver", 3), ("Gold", 5)]   # employés par contrat, tous dans le même bâtiment tiré au hasard
 
-class ContractsDialog(tk.Toplevel):
+class ContractsDialog(Dialog):
     """Contrats utilisés par type + nouveaux employés de chaque bâtiment ; le total ajouté doit correspondre."""
     def __init__(self, app):
-        super().__init__(app.root)
-        self.app, self.result = app, None
-        self.title("Contracts used")
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
+        super().__init__(app.root, "Contracts used")
+        frm = self.frm
+        self.app = app
         ttk.Label(frm, text="Contracts used", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
         top = ttk.Frame(frm)
         top.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -1270,13 +1246,9 @@ class ContractsDialog(tk.Toplevel):
         row = len(self.vars) + 4
         self.status = ttk.Label(frm, text="", font=("Segoe UI", 10, "bold"))
         self.status.grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        btns = ttk.Frame(frm); btns.grid(row=row + 1, column=0, columnspan=3, pady=(8, 0))
-        ttk.Button(btns, text="Confirm", style="Go.TButton", command=self._ok).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.buttons(row + 1, 3, "Confirm", self._ok, "Go.TButton", pady=8)
         self._update()
-        self.grab_set()
-        self.bind("<Return>", lambda e: self._ok())
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.modal()
 
     def _read(self):
         """(nouveaux employés par bâtiment modifié, total ajouté, employés attendus des contrats ou None) ; ValueError si invalide."""
@@ -1334,17 +1306,13 @@ class ContractsDialog(tk.Toplevel):
         self.destroy()
 
 # ----------------------------------------------------------------------------- coût pour atteindre un nombre d'employés
-class TargetDialog(tk.Toplevel):
+class TargetDialog(Dialog):
     """Bâtiment + nombre d'employés visé -> coût, gain (places de héros comprises), comparaison avec le plan conseillé,
     achats appliqués d'un clic ; budget -> employés atteints ; tableau de tous les bâtiments (prochaine place, max)."""
     def __init__(self, app):
-        super().__init__(app.root)
+        super().__init__(app.root, "Cost to reach")
+        frm = self.frm
         self.app, self._job = app, None
-        self.title("Cost to reach")
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
         ttk.Label(frm, text="Building").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.name = tk.StringVar()
         self.cb = ttk.Combobox(frm, textvariable=self.name, state="readonly", width=24)
@@ -1377,12 +1345,9 @@ class TargetDialog(tk.Toplevel):
         self.cheap = ttk.Label(cheap, text="", justify="left", wraplength=540)
         self.cheap.pack(side="left")
         self.cheap_btn = ttk.Button(cheap, text="Show", command=lambda: self._select(self.best_max, "max"))
-        cols = ("name", "emp", "slot", "slot_cost", "max_cost", "payback")
-        heads = ("Building", "Employees", "Next hero slot", "Cost to slot", "Cost to max", "Payback to max")
-        self.tree = ttk.Treeview(frm, columns=cols, show="headings", height=8)
-        for c, h, w in zip(cols, heads, (150, 90, 110, 95, 95, 105)):
-            self.tree.heading(c, text=h, command=lambda c=c: app.sort_by(self.tree, c))
-            self.tree.column(c, width=w, anchor="w" if c == "name" else "e")
+        self.tree = make_table(frm, [("name", "Building", 150), ("emp", "Employees", 90), ("slot", "Next hero slot", 110),
+                                     ("slot_cost", "Cost to slot", 95), ("max_cost", "Cost to max", 95),
+                                     ("payback", "Payback to max", 105)], ("name",), 8, app.sort_by, scroll=False)
         self.tree.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         self.tree.bind("<Double-1>", self._tree_pick)
         ttk.Label(frm, text="Double-click a row to see it above (target = max).", foreground="#666").grid(
@@ -1391,7 +1356,6 @@ class TargetDialog(tk.Toplevel):
 
         self.target.trace_add("write", lambda *a: self._schedule())
         self.budget.trace_add("write", lambda *a: self._schedule())
-        self.bind("<Escape>", lambda e: self.destroy())
         self._refresh_all()
 
     # données relues à chaque fois : la fenêtre reste juste après un achat ou une annulation (↶)
@@ -1409,7 +1373,7 @@ class TargetDialog(tk.Toplevel):
             self.name.set(getattr(self.app, "target_building", None) if getattr(self.app, "target_building", None) in names
                           else names[0] if names else "")
         items = (d["items_min"] * 60 + d["items_hour"] * 3600) * total_income(d)
-        self.budget.set(fmt_gold(self.app.gold_now() + items).replace(" ", ""))
+        self.budget.set(gold_text(self.app.gold_now() + items))
         self._table()
         self._building_changed()
 
@@ -1591,19 +1555,14 @@ class TargetDialog(tk.Toplevel):
         self._refresh_all()
 
 # ----------------------------------------------------------------------------- points de talent (Commerce Ability)
-class BookCostsDialog(tk.Toplevel):
+class BookCostsDialog(Dialog):
     """Tableau des coûts en Commerce Books de tous les niveaux, modifiable. result : coûts relevés {"niveau": livres}, ou None."""
     ROWS = 25
 
     def __init__(self, parent):
-        super().__init__(parent)
-        self.result = None
+        super().__init__(parent, "Commerce Books — cost of each level")
+        frm = self.frm
         self.known = dict(parent.app.data.get("book_costs", {}))
-        self.title("Commerce Books — cost of each level")
-        self.transient(parent)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
         cols = -(-TALENT_MAX // self.ROWS)
         ttk.Label(frm, text="Books needed to go from each level to the next one (e.g. 29 = cost of 29 → 30). Blue = your costs, black = calculated. "
                             "Empty a box to go back to the calculated cost. Enter or ↓ = next level, ↑ = previous level.",
@@ -1622,11 +1581,8 @@ class BookCostsDialog(tk.Toplevel):
             v.trace_add("write", lambda *a, lv=lv: self._paint(lv))
             self.cells.append((v, ent))
             self._paint(lv)
-        btns = ttk.Frame(frm); btns.grid(row=self.ROWS + 1, column=0, columnspan=2 * cols, pady=(10, 0))
-        ttk.Button(btns, text="Save costs", style="Go.TButton", command=self._save).pack(side="left", padx=4)
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left", padx=4)
+        self.buttons(self.ROWS + 1, 2 * cols, "Save costs", self._save, "Go.TButton")
         self.grab_set()
-        self.bind("<Escape>", lambda e: self.destroy())
         self._go(0)
 
     def _go(self, lv):
@@ -1665,17 +1621,13 @@ class BookCostsDialog(tk.Toplevel):
         self.result = out
         self.destroy()
 
-class TalentDialog(tk.Toplevel):
+class TalentDialog(Dialog):
     """Niveaux de Commerce Ability des héros + points disponibles -> où mettre les points."""
     def __init__(self, app):
-        super().__init__(app.root)
-        self.app, self.result = app, None
+        super().__init__(app.root, "Commerce Books — Commerce Ability")
+        frm = self.frm
+        self.app = app
         d = app.data
-        self.title("Commerce Books — Commerce Ability")
-        self.transient(app.root)
-        self.resizable(False, False)
-        frm = ttk.Frame(self, padding=12)
-        frm.pack(fill="both", expand=True)
         top = ttk.Frame(frm); top.grid(row=0, column=0, columnspan=10, sticky="w")
         ttk.Label(top, text="Commerce Books available").pack(side="left")
         self.points = tk.StringVar(value=str(int(d.get("talent_points", 0))))
@@ -1700,9 +1652,8 @@ class TalentDialog(tk.Toplevel):
         by_name = {b["name"]: b for b in d["buildings"]}
         heroes = d.get("heroes", [])
         # comme dans le jeu : qualité (UR d'abord), puis niveau du héros, puis nom
-        rank = lambda h: RARITIES.index(h["rarity"]) if h.get("rarity") in RARITIES else len(RARITIES)
         order = sorted((i for i in range(len(heroes)) if not locked(heroes[i])),
-                       key=lambda i: (rank(heroes[i]), -heroes[i]["level"], heroes[i]["name"]))
+                       key=lambda i: (rarity_rank(heroes[i]), -heroes[i]["level"], heroes[i]["name"]))
         self.rows = {}
         for r, i in enumerate(order, start=3):
             h = heroes[i]
@@ -1739,7 +1690,6 @@ class TalentDialog(tk.Toplevel):
         self.points.trace_add("write", lambda *a: self._update())
         self._update()
         self.grab_set()
-        self.bind("<Escape>", lambda e: self.destroy())
 
     def _levels(self):
         """{indice: niveau} des héros dont le niveau est renseigné ; ValueError si une case est invalide."""
@@ -1840,6 +1790,24 @@ class TalentDialog(tk.Toplevel):
         self.destroy()
 
 # ----------------------------------------------------------------------------- application
+def make_table(parent, columns, left, height, sort=None, scroll=True, **tags):
+    """Tableau à colonnes (clé, titre, largeur) ; left : clés alignées à gauche ; sort(tableau, clé) au clic sur un titre ;
+    tags : {étiquette: options de couleur}."""
+    tree = ttk.Treeview(parent, columns=[c for c, _, _ in columns], show="headings", height=height)
+    for c, title, width in columns:
+        tree.heading(c, text=title, **({"command": lambda c=c: sort(tree, c)} if sort else {}))
+        tree.column(c, width=width, anchor="w" if c in left else "e")
+    for tag, options in tags.items():
+        tree.tag_configure(tag, **options)
+    if scroll:
+        sb = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+    return tree
+
+GREY = dict(foreground="#999999")   # éléments verrouillés
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1961,9 +1929,9 @@ class App:
         btns = ttk.Frame(card); btns.pack(anchor="w")
         self.b_bought = ttk.Button(btns, text="✓ I bought it (10 employees)", style="Go.TButton", command=self.on_bought)
         self.b_bought.pack(side="left", padx=(0, 6))
-        self.b_hour = ttk.Button(btns, text="✓ I used one 1 h item", command=lambda: self.on_item("items_hour", 3600))
+        self.b_hour = ttk.Button(btns, text="✓ I used 1 × 1 h item", command=lambda: self.on_item("items_hour", 3600))
         self.b_hour.pack(side="left", padx=6)
-        self.b_min = ttk.Button(btns, text="✓ I used one 1 min item", command=lambda: self.on_item("items_min", 60))
+        self.b_min = ttk.Button(btns, text="✓ I used 1 × 1 min item", command=lambda: self.on_item("items_min", 60))
         self.b_min.pack(side="left", padx=6)
         ttk.Button(btns, text="📜 Contracts used", command=self.on_contracts).pack(side="left", padx=6)
         ttk.Button(btns, text="🎯 Cost to reach…", command=lambda: TargetDialog(self)).pack(side="left", padx=6)
@@ -1979,20 +1947,10 @@ class App:
 
         lst = ttk.LabelFrame(f, text=" Upcoming purchases (price rises with each purchase) ", padding=6)
         lst.pack(fill="both", expand=True, pady=(10, 0))
-        cols = ("n", "name", "price", "gain", "payback", "cum", "fin")
-        heads = ("#", "Building", "Price", "Gain (/s)", "Payback", "Cumulative cost", "Funding")
-        widths = (40, 190, 100, 100, 100, 110, 330)
-        self.plan_tree = ttk.Treeview(lst, columns=cols, show="headings", height=12)
-        for c, h, w in zip(cols, heads, widths):
-            self.plan_tree.heading(c, text=h)
-            self.plan_tree.column(c, width=w, anchor="w" if c in ("name", "fin") else "e")
-        sb = ttk.Scrollbar(lst, orient="vertical", command=self.plan_tree.yview)
-        self.plan_tree.configure(yscrollcommand=sb.set)
-        self.plan_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.plan_tree.tag_configure("gold", background="#c6efce")
-        self.plan_tree.tag_configure("items", background="#fff3c4")
-        self.plan_tree.tag_configure("wait", background="#f2f2f2")
+        self.plan_tree = make_table(lst, [("n", "#", 40), ("name", "Building", 190), ("price", "Price", 100), ("gain", "Gain (/s)", 100),
+                                          ("payback", "Payback", 100), ("cum", "Cumulative cost", 110), ("fin", "Funding", 330)],
+                                    ("name", "fin"), 12, gold=dict(background="#c6efce"), items=dict(background="#fff3c4"),
+                                    wait=dict(background="#f2f2f2"))
 
     # ---------- onglet bâtiments
     def _build_buildings(self):
@@ -2020,15 +1978,10 @@ class App:
         ttk.Label(glob, text="Fishing (%)").grid(row=2, column=4, sticky="w", padx=6)
         for c, fa in enumerate(FACTIONS):   # Fishing Boost par classe (« +50% Income for Muses-class Employees »)
             entry("fishing:" + fa, 2, 5 + c)
-        cols = ("name", "faction", "emp", "price", "growth", "income", "gain", "payback", "upg")
-        heads = ("Building", "Faction", "Employees", "Price ×10", "Increase/purchase", "Income (/s)", "Hire gain (/s)",
-                 "Payback", "Upgrade (/s per material)")
-        widths = (170, 90, 90, 110, 100, 100, 120, 90, 160)
-        self.b_tree = ttk.Treeview(f, columns=cols, show="headings", height=18)
-        self.b_tree.tag_configure("locked", foreground="#999999")
-        for c, h, w in zip(cols, heads, widths):
-            self.b_tree.heading(c, text=h, command=lambda c=c: self.sort_by(self.b_tree, c))
-            self.b_tree.column(c, width=w, anchor="w" if c == "name" else "e")
+        self.b_tree = make_table(f, [("name", "Building", 170), ("faction", "Faction", 90), ("emp", "Employees", 90),
+                                     ("price", "Price ×10", 110), ("growth", "Increase/purchase", 100), ("income", "Income (/s)", 100),
+                                     ("gain", "Hire gain (/s)", 120), ("payback", "Payback", 90), ("upg", "Upgrade (/s per material)", 160)],
+                                 ("name",), 18, self.sort_by, scroll=False, locked=GREY)
         self.b_tree.pack(fill="both", expand=True)
         self.b_tree.bind("<Double-1>", lambda e: self.on_edit())
         btns = ttk.Frame(f); btns.pack(fill="x", pady=(8, 0))
@@ -2047,21 +2000,13 @@ class App:
                   foreground="#444", wraplength=1000).pack(anchor="w", pady=(0, 6))
         self.h_summary = ttk.Label(f, text="", style="Mid.TLabel")
         self.h_summary.pack(anchor="w", pady=(0, 6))
-        cols = ("name", "rarity", "faction", "level", "ability", "e1", "e2", "cur", "cur_gain", "adv", "adv_gain")
-        heads = ("Hero", "Rarity", "Faction", "Level", "Income bonus", "Effect 1 (lv. 50)", "Effect 2 (lv. 200)",
-                 "Current building", "Earns (/s)", "Advised building", "Would earn (/s)")
-        widths = (85, 50, 80, 50, 135, 165, 150, 140, 85, 140, 95)
         box = ttk.Frame(f); box.pack(fill="both", expand=True)
-        self.h_tree = ttk.Treeview(box, columns=cols, show="headings", height=16)
-        for c, h, w in zip(cols, heads, widths):
-            self.h_tree.heading(c, text=h, command=lambda c=c: self.sort_by(self.h_tree, c))
-            self.h_tree.column(c, width=w, anchor="e" if c in ("level", "cur_gain", "adv_gain") else "w")
-        self.h_tree.tag_configure("move", background="#fff3c4")
-        self.h_tree.tag_configure("locked", foreground="#999999")
-        sb = ttk.Scrollbar(box, orient="vertical", command=self.h_tree.yview)
-        self.h_tree.configure(yscrollcommand=sb.set)
-        self.h_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        self.h_tree = make_table(box, [("name", "Hero", 85), ("rarity", "Rarity", 50), ("faction", "Faction", 80), ("level", "Level", 50),
+                                       ("ability", "Income bonus", 135), ("e1", "Effect 1 (lv. 50)", 165), ("e2", "Effect 2 (lv. 200)", 150),
+                                       ("cur", "Current building", 140), ("cur_gain", "Earns (/s)", 85),
+                                       ("adv", "Advised building", 140), ("adv_gain", "Would earn (/s)", 95)],
+                                 ("name", "rarity", "faction", "ability", "e1", "e2", "cur", "adv"), 16, self.sort_by,
+                                 move=dict(background="#fff3c4"), locked=GREY)
         self.h_tree.bind("<Double-1>", lambda e: self.on_edit_hero())
         btns = ttk.Frame(f); btns.pack(fill="x", pady=(8, 0))
         ttk.Button(btns, text="Edit (or double-click)", command=self.on_edit_hero).pack(side="left")
@@ -2084,19 +2029,10 @@ class App:
                   foreground="#444", wraplength=1000).pack(anchor="w", pady=(0, 6))
         self.c_summary = ttk.Label(f, text="", style="Mid.TLabel", justify="left")
         self.c_summary.pack(anchor="w", pady=(0, 6))
-        cols = ("name", "rarity") + tuple(COMP_ORDER) + ("total", "disc")
-        heads = ("Companion", "Rarity") + tuple(COMP_ORDER) + ("Total", "Hiring discount")
         box = ttk.Frame(f); box.pack(fill="both", expand=True)
-        self.c_tree = ttk.Treeview(box, columns=cols, show="headings", height=16)
-        for c, h in zip(cols, heads):
-            self.c_tree.heading(c, text=h, command=lambda c=c: self.sort_by(self.c_tree, c))
-            self.c_tree.column(c, width=150 if c in ("name", "disc") else 60 if c == "rarity" else 100,
-                               anchor="w" if c in ("name", "rarity") else "e")
-        self.c_tree.tag_configure("locked", foreground="#999999")
-        sb = ttk.Scrollbar(box, orient="vertical", command=self.c_tree.yview)
-        self.c_tree.configure(yscrollcommand=sb.set)
-        self.c_tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        self.c_tree = make_table(box, [("name", "Companion", 150), ("rarity", "Rarity", 60), *((c, c, 100) for c in COMP_ORDER),
+                                       ("total", "Total", 100), ("disc", "Hiring discount", 150)],
+                                 ("name", "rarity"), 16, self.sort_by, locked=GREY)
         self.c_tree.bind("<Double-1>", lambda e: self.on_edit_companion())
         btns = ttk.Frame(f); btns.pack(fill="x", pady=(8, 0))
         ttk.Button(btns, text="Edit (or double-click)", command=self.on_edit_companion).pack(side="left")
@@ -2107,8 +2043,7 @@ class App:
         d = self.data
         comps = d.get("companions", [])
         self.c_tree.delete(*self.c_tree.get_children())
-        rank = lambda c: RARITIES.index(c["rarity"]) if c.get("rarity") in RARITIES else len(RARITIES)
-        for i in sorted(range(len(comps)), key=lambda i: (rank(comps[i]), comps[i]["name"])):
+        for i in sorted(range(len(comps)), key=lambda i: (rarity_rank(comps[i]), comps[i]["name"])):
             c = comps[i]
             vals = [c["bonus"].get(f, 0.0) for f in COMP_ORDER]
             self.c_tree.insert("", "end", iid=str(i), tags=("locked",) if locked(c) else (), values=(
@@ -2126,10 +2061,6 @@ class App:
                 f"{f} +{fmt_num(d['companions_f'][f], 0)} %" for f in COMP_ORDER)
                 + ". Add your companions to get your real values.", foreground="#b35c00")
         self.apply_sort(self.c_tree)
-
-    def selected_companion(self):
-        sel = self.c_tree.selection()
-        return int(sel[0]) if sel else None
 
     def _discount_changed(self, old, new):
         """Réduction d'embauche modifiée : demande si les prix du jeu viennent de bouger, et les recalcule si oui.
@@ -2149,21 +2080,14 @@ class App:
         ratios = self._discount_changed(self.data.get("companions", []), comps)
         if ratios is None:
             return
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         self.data["companions"] = comps
         changed = rescale_prices(self.data, ratios)
-        for i in changed:
-            if i in self.pending:
-                self.pending.remove(i)
-            self.fix_vars.pop(i, None)
-        if changed:
-            self.pending = changed + self.pending
-            self.fix_built = None
+        self.recheck_prices(changed)
         self.save_refresh()
 
     def on_edit_companion(self):
-        i = self.selected_companion()
+        i = self.selected(self.c_tree)
         if i is None:
             return
         c = self.data["companions"][i]
@@ -2181,14 +2105,8 @@ class App:
             self._save_companions(self.data.get("companions", []) + [dlg.result])
 
     def on_delete_companion(self):
-        i = self.selected_companion()
-        if i is None:
-            return
-        name = self.data["companions"][i]["name"]
-        if messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
-            self.snapshot()
-            self.materialize_gold()
-            del self.data["companions"][i]
+        i = self.selected(self.c_tree)
+        if i is not None and self.delete_item("companions", i):
             self.save_refresh()
 
     @staticmethod
@@ -2302,20 +2220,15 @@ class App:
             base = tree.heading(c, "text").rstrip(" ▲▼")
             tree.heading(c, text=base + ((" ▲" if rev else " ▼") if c == col else ""))
 
-    def selected_hero(self):
-        sel = self.h_tree.selection()
-        return int(sel[0]) if sel else None
-
     def on_edit_hero(self):
-        i = self.selected_hero()
+        i = self.selected(self.h_tree)
         if i is None:
             return
         h = self.data["heroes"][i]
         dlg = HeroDialog(self, h, f"Edit — {h['name']}")
         self.root.wait_window(dlg)
         if dlg.result:
-            self.snapshot()
-            self.materialize_gold()
+            self.begin_change()
             self.data["heroes"][i] = dlg.result
             self.save_refresh()
 
@@ -2324,20 +2237,13 @@ class App:
         dlg = HeroDialog(self, h, "Add a hero")
         self.root.wait_window(dlg)
         if dlg.result:
-            self.snapshot()
-            self.materialize_gold()
+            self.begin_change()
             self.data.setdefault("heroes", []).append(dlg.result)
             self.save_refresh()
 
     def on_delete_hero(self):
-        i = self.selected_hero()
-        if i is None:
-            return
-        name = self.data["heroes"][i]["name"]
-        if messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
-            self.snapshot()
-            self.materialize_gold()
-            del self.data["heroes"][i]
+        i = self.selected(self.h_tree)
+        if i is not None and self.delete_item("heroes", i):
             self.save_refresh()
 
     def on_talents(self):
@@ -2347,8 +2253,7 @@ class App:
         if not dlg.result:
             return
         levels, add, points_left = dlg.result
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         for i, lv in levels.items():
             h = self.data["heroes"][i]
             n = add.get(i, 0)
@@ -2363,16 +2268,42 @@ class App:
         changes = [(i, advice[i]) for i in idx if i < len(advice) and advice[i] and advice[i] != self.data["heroes"][i].get("building")]
         if not changes:
             return
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         for i, name in changes:
             self.data["heroes"][i]["building"] = name
         self.save_refresh()
 
     # ---------- actions
+    @staticmethod
+    def selected(tree):
+        """Indice (dans les données) de la ligne choisie, ou None."""
+        sel = tree.selection()
+        return int(sel[0]) if sel else None
+
+    def delete_item(self, key, i):
+        """Supprime data[key][i] après confirmation (sans enregistrer). Renvoie son nom, ou None si annulé."""
+        name = self.data[key][i]["name"]
+        if not messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
+            return None
+        self.begin_change()
+        del self.data[key][i]
+        return name
+
     def snapshot(self):
         self.undo_stack.append((copy.deepcopy(self.data), list(self.pending)))
         del self.undo_stack[:-50]
+
+    def begin_change(self):
+        """À appeler avant toute modification : point d'annulation, et or gagné jusqu'ici compté avec l'ancien revenu."""
+        self.snapshot()
+        self.materialize_gold()
+
+    def recheck_prices(self, indices):
+        """Met les prix de ces bâtiments en tête des prix à vérifier."""
+        self.pending = list(indices) + [i for i in self.pending if i not in indices]
+        for i in indices:
+            self.fix_vars.pop(i, None)
+        self.fix_built = None
 
     def undo(self):
         if not self.undo_stack:
@@ -2396,8 +2327,7 @@ class App:
             return
         ent.config(bg="#fff3c4")
         if abs(val - self._glob_get(key)) > 1e-9:
-            self.snapshot()
-            self.materialize_gold()
+            self.begin_change()
             if key in FACTIONS:
                 self.data["factions"][key] = val
             elif key.startswith("fishing:"):
@@ -2420,8 +2350,7 @@ class App:
 
     def apply_purchases(self, steps):
         """Applique une suite d'embauches (indice, prix) : or, employés, prix prévus, prix à vérifier."""
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         bought = []
         for step in steps:
             i, price = step[0], step[1]
@@ -2435,12 +2364,7 @@ class App:
             b["price_estimated"] = True
             if i not in bought:
                 bought.append(i)
-        for i in bought:
-            if i in self.pending:
-                self.pending.remove(i)
-            self.fix_vars.pop(i, None)
-        self.pending = bought + self.pending
-        self.fix_built = None
+        self.recheck_prices(bought)
         self.save_refresh()
         if self.pending and self.pending[0] in self.fix_entries:
             ent = self.fix_entries[self.pending[0]]
@@ -2502,8 +2426,7 @@ class App:
         self.root.wait_window(dlg)
         if not dlg.result:
             return
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         changed = []
         for i, emp in dlg.result.items():
             b = self.data["buildings"][i]
@@ -2512,12 +2435,7 @@ class App:
                 b["price_estimated"] = True
                 changed.append(i)
             b["employees"] = emp
-        for i in changed:
-            if i in self.pending:
-                self.pending.remove(i)
-            self.fix_vars.pop(i, None)
-        self.pending = changed + self.pending
-        self.fix_built = None
+        self.recheck_prices(changed)
         self.save_refresh()
 
     def on_toggle_spend(self):
@@ -2528,10 +2446,11 @@ class App:
         if self.data[key] <= 0:
             messagebox.showinfo("Items", "You have no item of this type left (update the quantity at the top).")
             return
+        n = min(self.item_n[key], self.data[key])
         self.snapshot()
-        self.data[key] -= 1
+        self.data[key] -= n
         self.materialize_gold()
-        self.data["gold"] += total_income(self.data) * seconds
+        self.data["gold"] += total_income(self.data) * seconds * n
         self.save_refresh()
 
     def on_fix_price(self, indices):
@@ -2552,8 +2471,7 @@ class App:
                     "Price check", f"{b['name']}: {fmt_gold(price)} is not higher than the last confirmed price "
                                    f"({fmt_gold(prev[-1])}) at fewer employees.\n\nIs this really the new Hire price shown in game?"):
                 return
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
         log = []
         for i, price in values.items():
@@ -2599,8 +2517,7 @@ class App:
         if not dlg.result:
             return
         nxt, cost, emp = dlg.result
-        self.snapshot()
-        self.materialize_gold()
+        self.begin_change()
         self.data["materials"] -= int(b["upg_cost"])
         self.data.setdefault("upg_log", []).append(dict(
             name=b["name"], level=lvl, next=nxt, old_cost=int(b["upg_cost"]), cost=cost,
@@ -2608,18 +2525,13 @@ class App:
         b["level"], b["next_level"], b["upg_cost"], b["max_emp"] = lvl, nxt, cost, emp
         self.save_refresh()
 
-    def selected_index(self):
-        sel = self.b_tree.selection()
-        return int(sel[0]) if sel else None
-
     def edit_building(self, i, message=None, snapshot=True):
         b = self.data["buildings"][i]
         dlg = EditDialog(self, b, f"Edit — {b['name']}", message)
         self.root.wait_window(dlg)
         if dlg.result:
             if snapshot:
-                self.snapshot()
-            self.materialize_gold()
+                self.begin_change()
             old, new = b["name"], dlg.result["name"]
             if old != new:
                 for h in self.data.get("heroes", []):
@@ -2630,7 +2542,7 @@ class App:
             self.save_refresh()
 
     def on_edit(self):
-        i = self.selected_index()
+        i = self.selected(self.b_tree)
         if i is not None:
             self.edit_building(i)
 
@@ -2639,19 +2551,14 @@ class App:
         dlg = EditDialog(self, nb, "Add a building")
         self.root.wait_window(dlg)
         if dlg.result:
-            self.snapshot()
-            self.materialize_gold()
+            self.begin_change()
             self.data["buildings"].append(dlg.result)
             self.save_refresh()
 
     def on_delete(self):
-        i = self.selected_index()
-        if i is None:
-            return
-        name = self.data["buildings"][i]["name"]
-        if messagebox.askyesno("Delete", f"Delete “{name}”? (you can undo with ↶)"):
-            self.snapshot()
-            del self.data["buildings"][i]
+        i = self.selected(self.b_tree)
+        name = self.delete_item("buildings", i) if i is not None else None
+        if name:
             for h in self.data.get("heroes", []):
                 if h.get("building") == name:
                     h["building"] = ""
@@ -2674,7 +2581,7 @@ class App:
         d = self.data
         for key, (v, ent) in self.top_vars.items():
             val = self.gold_now() if key == "gold" else d[key]
-            v.set(fmt_gold(val).replace(" ", "") if key in ("gold", "spies", "fish_income") else fmt_num(val, 1).replace(".0", "") if key == "default_growth" else str(int(val)))
+            v.set(gold_text(val) if key in ("gold", "spies", "fish_income") else fmt_num(val, 1).replace(".0", "") if key == "default_growth" else str(int(val)))
             ent.config(bg="#fff3c4")
         self.refresh_live()
         self.refresh_static()
@@ -2685,7 +2592,7 @@ class App:
         if self.data.get("live_gold", True):
             v, ent = self.top_vars["gold"]
             if self.root.focus_get() is not ent:
-                v.set(fmt_gold(self.gold_now()).replace(" ", ""))
+                v.set(gold_text(self.gold_now()))
             self.refresh_live(update_list=(self._ticks % 10 == 0))
         self.root.after(1000, self.tick)
 
@@ -2725,6 +2632,7 @@ class App:
         gold_now = self.gold_now()
         tot = total_income(d)
         v_min, v_hour = tot * 60, tot * 3600
+        self.item_n = {"items_hour": 1, "items_min": 1}   # nombre d'objets validés par un clic (celui conseillé)
         items_val = d["items_min"] * v_min + d["items_hour"] * v_hour
         self.top_info.config(text=f"Total income: {fmt_gold(tot)}/s   •   one 1 min item = {fmt_gold(v_min)}   •   "
                                   f"one 1 h item = {fmt_gold(v_hour)}   •   Gold + items: {fmt_gold(gold_now + items_val)}")
@@ -2776,17 +2684,28 @@ class App:
                 if wait <= 15 * 60:
                     advice = f"wait about {fmt_duration(wait)}"
                 elif d["items_min"] >= n_min and n_min <= 10:
-                    advice = f"Use {n_min} 1 min item(s)"
+                    advice = f"Use {n_min} × 1 min item"
+                    self.item_n["items_min"] = n_min
                 elif d["items_hour"] > 0:
-                    advice = "Use one 1 h item"
+                    # reste de 15 min ou moins : on attend plutôt que d'entamer un objet de plus
+                    need = max(1, math.ceil(wait / 3600 - 0.25))
+                    n = self.item_n["items_hour"] = min(need, d["items_hour"])
+                    advice = f"Use {n} × 1 h item"
+                    if n < need:
+                        advice += f" ({need} needed)"
+                    elif wait > n * 3600:
+                        advice += f", then wait about {fmt_duration(wait - n * 3600)}"
                 elif d["items_min"] > 0:
-                    advice = f"Use 1 min items ({n_min} needed, you have {d['items_min']})"
+                    n = self.item_n["items_min"] = min(n_min, d["items_min"])
+                    advice = f"Use {n} × 1 min item" + (f" ({n_min} needed)" if n < n_min else "")
                 else:
                     advice = "No items left: wait"
                 self.g_title.config(text=f"You need {fmt_gold(missing)} more for {s['name']} — {advice}", foreground="#b35c00")
                 detail += f"\nOr wait about {fmt_duration(wait)} (normal income)."
                 self.b_bought.state(["!disabled"])
             self.g_detail.config(text=detail)
+        self.b_hour.config(text=f"✓ I used {self.item_n['items_hour']} × 1 h item")
+        self.b_min.config(text=f"✓ I used {self.item_n['items_min']} × 1 min item")
         self.b_hour.state(["!disabled"] if d["items_hour"] > 0 else ["disabled"])
         self.b_min.state(["!disabled"] if d["items_min"] > 0 else ["disabled"])
         self.update_mini(gold_now)
@@ -2821,14 +2740,14 @@ class App:
         for r, i in enumerate(self.pending, 1):
             b = d["buildings"][i]
             if i not in self.fix_vars:
-                self.fix_vars[i] = tk.StringVar(value=fmt_gold(b["price"]).replace(" ", ""))
+                self.fix_vars[i] = tk.StringVar(value=gold_text(b["price"]))
             ttk.Label(self.fix, text=f"{b['name']}:").grid(row=r, column=0, sticky="w")
             for col, steps in ((1, NUDGE_STEPS[::-1]), (3, NUDGE_STEPS)):   # -10 … -0.01 | prix | +0.01 … +10
                 box = ttk.Frame(self.fix)
                 box.grid(row=r, column=col, sticky="w")
                 for s in steps:
                     s = -s if col == 1 else s
-                    ttk.Button(box, text=f"{s:+g}", width=5, command=lambda i=i, s=s: self.nudge_price(i, s)).pack(side="left")
+                    ttk.Button(box, text=f"{s:+.2f}" if abs(s) < 1 else f"{s:+g}", width=5, command=lambda i=i, s=s: self.nudge_price(i, s)).pack(side="left")
             ent = ttk.Entry(self.fix, textvariable=self.fix_vars[i], width=12)
             ent.grid(row=r, column=2, sticky="w", padx=6, pady=1)
             ent.bind("<Return>", lambda e, i=i: self.on_fix_price([i]))
@@ -2905,43 +2824,39 @@ class App:
         self.b_total.config(text=f"Buildings: {fmt_gold(sum(income(b) for b in d['buildings']))}/s   •   "
                                  f"Total with Spies: {fmt_gold(tot)}/s")
 
+    # ---------- mini-fenêtre
+    def open_mini(self):
+        if getattr(self, "mini", None) and self.mini.winfo_exists():
+            self.mini.lift()
+            return
+        m = tk.Toplevel(self.root)
+        m.title("Laguna — mini")
+        m.attributes("-topmost", True)
+        m.attributes("-alpha", 0.92)
+        m.resizable(False, False)
+        frm = ttk.Frame(m, padding=8)
+        frm.pack(fill="both", expand=True)
+        self.m_gold = ttk.Label(frm, text="", font=("Segoe UI", 16, "bold"))
+        self.m_gold.pack(anchor="w")
+        self.m_next = ttk.Label(frm, text="", font=("Segoe UI", 10), wraplength=300, justify="left")
+        self.m_next.pack(anchor="w", pady=(2, 6))
+        row = ttk.Frame(frm)
+        row.pack(anchor="w")
+        ttk.Button(row, text="✓ Bought", command=self.on_bought).pack(side="left")
+        self.m_hour = ttk.Button(row, command=lambda: self.on_item("items_hour", 3600))
+        self.m_hour.pack(side="left", padx=4)
+        self.m_min = ttk.Button(row, command=lambda: self.on_item("items_min", 60))
+        self.m_min.pack(side="left")
+        self.mini = m
+        self.update_mini(self.gold_now())
 
-
-
-def _open_mini(self):
-    if getattr(self, "mini", None) and self.mini.winfo_exists():
-        self.mini.lift()
-        return
-    m = tk.Toplevel(self.root)
-    m.title("Laguna — mini")
-    m.attributes("-topmost", True)
-    m.attributes("-alpha", 0.92)
-    m.resizable(False, False)
-    frm = ttk.Frame(m, padding=8)
-    frm.pack(fill="both", expand=True)
-    self.m_gold = ttk.Label(frm, text="", font=("Segoe UI", 16, "bold"))
-    self.m_gold.pack(anchor="w")
-    self.m_next = ttk.Label(frm, text="", font=("Segoe UI", 10), wraplength=300, justify="left")
-    self.m_next.pack(anchor="w", pady=(2, 6))
-    row = ttk.Frame(frm)
-    row.pack(anchor="w")
-    ttk.Button(row, text="✓ Bought", command=self.on_bought).pack(side="left")
-    ttk.Button(row, text="✓ 1 h item", command=lambda: self.on_item("items_hour", 3600)).pack(side="left", padx=4)
-    ttk.Button(row, text="✓ 1 min item", command=lambda: self.on_item("items_min", 60)).pack(side="left")
-    self.mini = m
-    self.update_mini(self.gold_now())
-
-
-def _update_mini(self, gold_now):
-    if not (getattr(self, "mini", None) and self.mini.winfo_exists()):
-        return
-    self.m_gold.config(text=f"Gold: {fmt_gold(gold_now)}" + ("  (est.)" if self.data.get("live_gold", True) else ""))
-    self.m_next.config(text=self.g_title.cget("text").replace("➜ ", "→ "))
-
-
-App.open_mini = _open_mini
-App.update_mini = _update_mini
-
+    def update_mini(self, gold_now):
+        if not (getattr(self, "mini", None) and self.mini.winfo_exists()):
+            return
+        self.m_gold.config(text=f"Gold: {fmt_gold(gold_now)}" + ("  (est.)" if self.data.get("live_gold", True) else ""))
+        self.m_next.config(text=self.g_title.cget("text").replace("➜ ", "→ "))
+        self.m_hour.config(text=f"✓ {self.item_n['items_hour']} × 1 h item")
+        self.m_min.config(text=f"✓ {self.item_n['items_min']} × 1 min item")
 
 def main():
     root = tk.Tk()
@@ -2950,13 +2865,18 @@ def main():
         windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    selftest, errors = "--selftest" in sys.argv, []
+    if selftest:   # ouvre et ferme la fenêtre ; code de sortie 1 si une erreur est survenue
+        root.report_callback_exception = lambda *exc: (errors.append(exc), traceback.print_exception(*exc))
     app = App(root)
     app.tick()
-    if "--selftest" in sys.argv:
+    if selftest:
         root.after(1500, root.destroy)
     else:
         app.check_updates()
     root.mainloop()
+    if errors:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

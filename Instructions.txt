@@ -173,8 +173,11 @@ Planning a goal ("Cost to reach")
     it above.
 
 Items and contracts
-  - "I used one 1 h item" / "I used one 1 min item": removes one item
-    from your stock and adds the gold it gave you.
+  - "I used N x 1 h item" / "I used N x 1 min item": N is the number
+    advised for the next purchase (1 if none is needed). One click
+    removes them all from your stock and adds the gold they gave you.
+    If you used another number, change your stock and gold in the top
+    bar instead.
   - "Contracts used": for contracts that hire workers in random
     buildings. Enter how many Bronze (1 employee), Silver (3) and Gold
     (5) contracts you used: the total expected is shown below. Then type
