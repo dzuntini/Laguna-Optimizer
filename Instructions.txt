@@ -226,7 +226,8 @@ Top bar
   - Live gold (estimated): when ticked, your gold grows in real time
     with your income, so you don't have to retype it all the time.
   - Mini window: a small always-on-top window with the next action, to
-    keep next to the game.
+    keep next to the game. After "Bought", the new Hire price to check
+    appears below it, so you don't need the main window.
   - Total income and the gold value of 1 min / 1 h items.
 
 "What to do?" tab
@@ -279,9 +280,8 @@ Can I enter buildings, heroes or companions I have not unlocked yet?
   with a lock) but are ignored in every calculation. Untick it the day
   you unlock them in the game.
   All buildings, heroes and companions known so far are already in the
-  lists,
-  locked: when you unlock one, open it, untick "Locked" and enter its
-  values.
+  lists, locked: when you unlock one, open it, untick "Locked" and enter
+  its values. If you forget to untick it, the program asks when you save.
 
 Can I share my data?
   Your data is in "laguna_donnees.json". Send that file along with the

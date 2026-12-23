@@ -833,6 +833,17 @@ class Dialog(tk.Toplevel):
         """Bloque la fenêtre principale ; Entrée valide."""
         self.grab_set()
         self.bind("<Return>", lambda e: self._ok())
+        if hasattr(self, "locked"):   # bâtiment, héros ou compagnon : état à l'ouverture, pour offer_unlock
+            self.opened = self.locked.get(), {k: v.get() for k, v in self.vars.items()}
+
+    def offer_unlock(self, name):
+        """Fiche verrouillée dont on vient de changer les valeurs : la case « Locked » a pu être oubliée."""
+        was_locked, values = self.opened
+        if was_locked and self.locked.get() and values != {k: v.get() for k, v in self.vars.items()} and messagebox.askyesno(
+                "Still locked", f"“{name}” is still locked, so it is ignored in all calculations.\n\n"
+                                "Have you unlocked it in the game?", parent=self):
+            self.locked.set(False)
+        return self.locked.get()
 
 class EditDialog(Dialog):
     def __init__(self, app, b, title, message=None):
@@ -963,6 +974,7 @@ class EditDialog(Dialog):
         except ValueError:
             messagebox.showerror("Error", "One of the values is not a valid number.", parent=self)
             return
+        nb["locked"] = self.offer_unlock(nb["name"])
         if self.price_auto:
             nb["price_estimated"] = True   # prix prévu : pas ajouté à l'historique des relevés
         elif abs(nb["price"] - self.b.get("price", 0)) > 1e-6 * max(1, nb["price"]) or nb["employees"] != self.b.get("employees"):
@@ -1060,10 +1072,12 @@ class HeroDialog(Dialog):
 
     def _ok(self):
         try:
-            self.result = self._read()
+            nh = self._read()
         except ValueError:
             messagebox.showerror("Error", "One of the values is not a valid number.", parent=self)
             return
+        nh["locked"] = self.offer_unlock(nh["name"])
+        self.result = nh
         self.destroy()
 
 # ----------------------------------------------------------------------------- compagnons (bonus Companions par faction)
@@ -1115,8 +1129,9 @@ class CompanionDialog(Dialog):
             return
         r = self.rarity.get()
         cls = self.disc_class.get()
-        self.result = dict(name=self.name.get().strip() or "Unnamed", rarity=r if r in RARITIES else "", bonus=bonus,
-                           locked=self.locked.get(), disc_class=cls if cls in FACTIONS else "",
+        name = self.name.get().strip() or "Unnamed"
+        self.result = dict(name=name, rarity=r if r in RARITIES else "", bonus=bonus, locked=self.offer_unlock(name),
+                           disc_class=cls if cls in FACTIONS else "",
                            disc_pct=dict(BONDS).get(self.disc_pct.get(), 0.0) if cls in FACTIONS else 0.0)
         self.destroy()
 
@@ -1124,7 +1139,7 @@ class CompanionDialog(Dialog):
 class BoughtDialog(Dialog):
     """Combien d'achats ont vraiment été faits pour chaque bâtiment (si l'or a manqué avant la fin)."""
     def __init__(self, app, steps):
-        super().__init__(app.root, "Purchases made")
+        super().__init__(app.front, "Purchases made")
         frm = self.frm
         self.app = app
         ttk.Label(frm, text="If you ran out of gold, enter the employee count shown in game:",
@@ -1815,7 +1830,10 @@ class App:
         self.undo_stack = []
         self.pending = []
         self.fix_vars = {}
-        self.fix_entries = {}
+        self.fix_entries = {}   # cases de prix à vérifier de la grande fenêtre
+        self.mini = None
+        self.mini_entries = {}  # les mêmes dans la mini-fenêtre
+        self.front = root       # fenêtre où le joueur vient de cliquer : l'autre ne doit pas passer devant
         self.spend_budget = None
         root.title(f"Laguna Rosa — Purchase optimizer v{VERSION}")
         root.geometry("1100x760")
@@ -2366,8 +2384,8 @@ class App:
                 bought.append(i)
         self.recheck_prices(bought)
         self.save_refresh()
-        if self.pending and self.pending[0] in self.fix_entries:
-            ent = self.fix_entries[self.pending[0]]
+        ent = (self.fix_entries if self.front is self.root else self.mini_entries).get(self.pending[0]) if self.pending else None
+        if ent:
             ent.focus_set()
             ent.icursor("end")
 
@@ -2444,7 +2462,7 @@ class App:
 
     def on_item(self, key, seconds):
         if self.data[key] <= 0:
-            messagebox.showinfo("Items", "You have no item of this type left (update the quantity at the top).")
+            messagebox.showinfo("Items", "You have no item of this type left (update the quantity at the top).", parent=self.front)
             return
         n = min(self.item_n[key], self.data[key])
         self.snapshot()
@@ -2461,15 +2479,14 @@ class App:
                 values[i] = parse_gold(self.fix_vars[i].get())
                 tols[i] = typed_precision(self.fix_vars[i].get())
             except (ValueError, KeyError):
-                if i in self.fix_entries:
-                    self.fix_entries[i].configure(foreground="red")
+                self.color_price(i, "red")
                 return
         for i, price in values.items():   # le prix monte à chaque embauche : un prix identique ou plus bas est suspect
             b = self.data["buildings"][i]
             prev = [p for e, p in b.get("history", []) if e < b["employees"]]
             if prev and price <= prev[-1] and not messagebox.askyesno(
                     "Price check", f"{b['name']}: {fmt_gold(price)} is not higher than the last confirmed price "
-                                   f"({fmt_gold(prev[-1])}) at fewer employees.\n\nIs this really the new Hire price shown in game?"):
+                                   f"({fmt_gold(prev[-1])}) at fewer employees.\n\nIs this really the new Hire price shown in game?", parent=self.front):
                 return
         self.begin_change()
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -2731,6 +2748,10 @@ class App:
             w.destroy()
         self.fix_entries = {}
         self.fix_built = tuple(self.pending)
+        for i in self.pending:
+            if i not in self.fix_vars:
+                self.fix_vars[i] = tk.StringVar(value=gold_text(d["buildings"][i]["price"]))
+        self.build_mini_prices()
         if not self.pending:
             self.fix.pack_forget()
             return
@@ -2738,16 +2759,9 @@ class App:
                                  "then confirm) — optional, makes the price increase more accurate:",
                   foreground="#666").grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 4))
         for r, i in enumerate(self.pending, 1):
-            b = d["buildings"][i]
-            if i not in self.fix_vars:
-                self.fix_vars[i] = tk.StringVar(value=gold_text(b["price"]))
-            ttk.Label(self.fix, text=f"{b['name']}:").grid(row=r, column=0, sticky="w")
+            ttk.Label(self.fix, text=f"{d['buildings'][i]['name']}:").grid(row=r, column=0, sticky="w")
             for col, steps in ((1, NUDGE_STEPS[::-1]), (3, NUDGE_STEPS)):   # -10 … -0.01 | prix | +0.01 … +10
-                box = ttk.Frame(self.fix)
-                box.grid(row=r, column=col, sticky="w")
-                for s in steps:
-                    s = -s if col == 1 else s
-                    ttk.Button(box, text=f"{s:+.2f}" if abs(s) < 1 else f"{s:+g}", width=5, command=lambda i=i, s=s: self.nudge_price(i, s)).pack(side="left")
+                self.nudge_buttons(self.fix, i, [-s for s in steps] if col == 1 else steps).grid(row=r, column=col, sticky="w")
             ent = ttk.Entry(self.fix, textvariable=self.fix_vars[i], width=12)
             ent.grid(row=r, column=2, sticky="w", padx=6, pady=1)
             ent.bind("<Return>", lambda e, i=i: self.on_fix_price([i]))
@@ -2757,6 +2771,19 @@ class App:
             ttk.Button(self.fix, text="✓ Confirm all", command=lambda: self.on_fix_price(list(self.pending))).grid(
                 row=len(self.pending) + 1, column=2, columnspan=3, sticky="w", padx=6, pady=(4, 0))
         self.fix.pack(anchor="w", pady=(10, 0))
+
+    def nudge_buttons(self, parent, i, steps):
+        """Cadre de boutons -10 … +10 pour le prix à vérifier du bâtiment i."""
+        box = ttk.Frame(parent)
+        for s in steps:
+            ttk.Button(box, text=f"{s:+.2f}" if abs(s) < 1 else f"{s:+g}", width=5,
+                       command=lambda s=s: self.nudge_price(i, s)).pack(side="left")
+        return box
+
+    def color_price(self, i, color):
+        for entries in (self.fix_entries, self.mini_entries):
+            if i in entries:
+                entries[i].configure(foreground=color)
 
     def nudge_price(self, i, step):
         """Corrige le prix à vérifier de step dans l'unité affichée (« 4.39T » + 0.01 -> « 4.40T »)."""
@@ -2770,8 +2797,7 @@ class App:
         except ValueError:
             return
         v.set(f"{max(val, 0.01):.2f}{suf}")
-        if i in self.fix_entries:
-            self.fix_entries[i].configure(foreground="")
+        self.color_price(i, "")
 
     def refresh_static(self):
         d = self.data
@@ -2825,8 +2851,48 @@ class App:
                                  f"Total with Spies: {fmt_gold(tot)}/s")
 
     # ---------- mini-fenêtre
+    MINI_PRICES = 3   # prix à vérifier affichés en même temps
+
+    def mini_open(self):
+        return self.mini is not None and self.mini.winfo_exists()
+
+    def from_mini(self, action, *args):
+        """Action lancée depuis la mini-fenêtre : curseur et messages restent là, la grande fenêtre ne passe pas devant."""
+        self.front = self.mini
+        try:
+            action(*args)
+        finally:
+            self.front = self.root
+
+    def build_mini_prices(self):
+        """Prix à vérifier, sous les boutons de la mini-fenêtre (mêmes valeurs que dans la grande)."""
+        self.mini_entries = {}
+        if not self.mini_open():
+            return
+        for w in self.m_fix.winfo_children():
+            w.destroy()
+        if not self.pending:
+            self.m_fix.pack_forget()   # un cadre vidé garderait sa hauteur
+            return
+        ttk.Label(self.m_fix, text="Check the new Hire price in game:", foreground="#666").pack(anchor="w")
+        for i in self.pending[:self.MINI_PRICES]:
+            confirm = lambda i=i: self.from_mini(self.on_fix_price, [i])
+            line = ttk.Frame(self.m_fix)
+            line.pack(anchor="w", fill="x", pady=(4, 0))
+            ttk.Label(line, text=f"{self.data['buildings'][i]['name']}:").pack(side="left")
+            ttk.Button(line, text="Confirm", command=confirm).pack(side="right")
+            ent = ttk.Entry(line, textvariable=self.fix_vars[i], width=10)
+            ent.pack(side="right", padx=6)
+            ent.bind("<Return>", lambda e, confirm=confirm: confirm())
+            self.mini_entries[i] = ent
+            self.nudge_buttons(self.m_fix, i, [-s for s in NUDGE_STEPS[::-1]] + NUDGE_STEPS).pack(anchor="w")
+        more = len(self.pending) - self.MINI_PRICES
+        if more > 0:
+            ttk.Label(self.m_fix, text=f"+ {more} more to check", foreground="#666").pack(anchor="w", pady=(4, 0))
+        self.m_fix.pack(anchor="w", fill="x", pady=(8, 0))
+
     def open_mini(self):
-        if getattr(self, "mini", None) and self.mini.winfo_exists():
+        if self.mini_open():
             self.mini.lift()
             return
         m = tk.Toplevel(self.root)
@@ -2842,16 +2908,18 @@ class App:
         self.m_next.pack(anchor="w", pady=(2, 6))
         row = ttk.Frame(frm)
         row.pack(anchor="w")
-        ttk.Button(row, text="✓ Bought", command=self.on_bought).pack(side="left")
-        self.m_hour = ttk.Button(row, command=lambda: self.on_item("items_hour", 3600))
+        ttk.Button(row, text="✓ Bought", command=lambda: self.from_mini(self.on_bought)).pack(side="left")
+        self.m_hour = ttk.Button(row, command=lambda: self.from_mini(self.on_item, "items_hour", 3600))
         self.m_hour.pack(side="left", padx=4)
-        self.m_min = ttk.Button(row, command=lambda: self.on_item("items_min", 60))
+        self.m_min = ttk.Button(row, command=lambda: self.from_mini(self.on_item, "items_min", 60))
         self.m_min.pack(side="left")
+        self.m_fix = ttk.Frame(frm)
         self.mini = m
+        self.build_mini_prices()
         self.update_mini(self.gold_now())
 
     def update_mini(self, gold_now):
-        if not (getattr(self, "mini", None) and self.mini.winfo_exists()):
+        if not self.mini_open():
             return
         self.m_gold.config(text=f"Gold: {fmt_gold(gold_now)}" + ("  (est.)" if self.data.get("live_gold", True) else ""))
         self.m_next.config(text=self.g_title.cget("text").replace("➜ ", "→ "))

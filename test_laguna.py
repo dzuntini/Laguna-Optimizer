@@ -238,6 +238,22 @@ class Window(unittest.TestCase):
                 self.assertEqual(len(app.undo_stack), n + 1)
         self.showerror.assert_not_called()
 
+    def test_forgotten_lock(self):
+        """Fiche verrouillée remplie : proposer de la débloquer, mais seulement si une valeur a changé."""
+        app = self.app
+        cases = (("companions", m.CompanionDialog, "Keepers"), ("heroes", m.HeroDialog, "ability"), ("buildings", m.EditDialog, "employees"))
+        for key, dialog, field in cases:
+            item = next(x for x in app.data[key] if m.locked(x))
+            for value, answer, asked, still_locked in ((None, True, 0, True), ("179", False, 1, True), ("179", True, 1, False)):
+                with self.subTest(key, value=value, answer=answer):
+                    self.askyesno.reset_mock()
+                    self.askyesno.return_value = answer
+                    w = dialog(app, item, "test")
+                    if value:
+                        w.vars[field].set(value)
+                    w._ok()
+                    self.assertEqual((self.askyesno.call_count, w.result["locked"]), (asked, still_locked))
+
     def test_buy_confirm_and_undo(self):
         app = self.app
         app.data["gold"] = 1e13
@@ -350,10 +366,41 @@ class Window(unittest.TestCase):
         self.assertAlmostEqual(app.data["gold"] / expected, 1, places=2)
 
     def test_mini_window(self):
-        self.app.open_mini()
-        self.addCleanup(self.app.mini.destroy)
-        self.app.refresh()
-        self.assertTrue(self.app.m_next["text"])
+        """Achat et prix vérifié sans quitter la mini-fenêtre."""
+        app = self.app
+        app.open_mini()
+        self.addCleanup(app.mini.destroy)
+        app.data["gold"] = 1e13
+        app.refresh()
+        button = lambda box, text: next(w for w in box.winfo_children() if w.winfo_class() == "TButton" and w["text"] == text)
+        with mock.patch.object(tk.Misc, "focus_set", autospec=True) as focus:
+            button(app.m_hour.master, "✓ Bought").invoke()
+        i = app.pending[0]
+        ent = app.mini_entries[i]
+        self.assertEqual([c.args[0] for c in focus.call_args_list], [ent])   # curseur dans la mini, pas dans la grande
+        self.assertEqual(ent.get(), app.fix_entries[i].get())
+        ent.delete(0, "end")
+        ent.insert(0, "4.39T")
+        button(app.m_fix.winfo_children()[2], "+0.01").invoke()
+        self.assertEqual(app.fix_entries[i].get(), "4.40T")
+        button(ent.master, "Confirm").invoke()
+        self.assertEqual((app.data["buildings"][i]["price"], app.pending, app.mini_entries), (4.40e12, [], {}))
+        self.assertFalse(app.m_fix.winfo_manager())
+        self.assertIs(app.front, self.root)
+
+    def test_mini_window_spend_all(self):
+        app = self.app
+        app.open_mini()
+        self.addCleanup(app.mini.destroy)
+        app.data["gold"] = 1e12
+        app.spend_var.set(True)
+        app.on_toggle_spend()
+        def accept(w):
+            self.assertIs(w.master, app.mini)
+            w._ok()
+        self.dialog(lambda: app.from_mini(app.on_bought), accept)
+        self.assertGreater(len(app.pending), app.MINI_PRICES)
+        self.assertEqual(list(app.mini_entries), app.pending[:app.MINI_PRICES])
 
 
 if __name__ == "__main__":
